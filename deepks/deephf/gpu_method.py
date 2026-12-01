@@ -227,6 +227,87 @@ def _finite_real_scalar(value, name: str) -> float:
     return result
 
 
+def _gpu_preconditioned_gmres(matvec, rhs, apply_precond, xp, *, rtol, max_iter, restart=None):
+    """Solve a real system from zero with left-preconditioned GMRES.
+
+    Return the solution, convergence flag, number of operator applications, and
+    relative preconditioned residual (estimated by Givens rotations within a
+    cycle). Explicit residual evaluations at restarts also count toward max_iter.
+    """
+    rhs = xp.asarray(rhs, dtype=xp.float64)
+    solution = xp.zeros_like(rhs)
+    residual = apply_precond(rhs)
+    beta = rhs_norm = float(xp.linalg.norm(residual))
+    if beta == 0.0:
+        return solution, True, 0, 0.0
+    if not np.isfinite(beta):
+        return solution, False, 0, np.inf
+
+    if restart is None:
+        restart = min(max(max_iter, 200), rhs.size)
+    if restart <= 0 or max_iter <= 0:
+        raise ValueError("GMRES restart and max_iter must be positive")
+    width = min(restart, max_iter, rhs.size)
+    basis = xp.empty((width, rhs.size), dtype=rhs.dtype)
+    hessenberg = np.zeros((width + 1, width))
+    cosines, sines = np.empty(width), np.empty(width)
+    rotated_rhs = np.empty(width + 1)
+
+    matvecs = 0
+    rel_res = 1.0
+    while matvecs < max_iter and rel_res > rtol:
+        steps = min(width, max_iter - matvecs)
+        basis[0] = residual / beta
+        rotated_rhs[0] = beta
+        for j in range(steps):
+            w = apply_precond(matvec(basis[j]))
+            matvecs += 1
+            # Two MGS passes (DGKS reorthogonalization). Accumulate both
+            # projections on device before transferring the small column.
+            projections = xp.zeros(j + 2, dtype=rhs.dtype)
+            for _ in range(2):
+                for i in range(j + 1):
+                    dot = xp.dot(basis[i], w)
+                    projections[i] += dot
+                    w = w - dot * basis[i]
+            projections[-1] = xp.linalg.norm(w)
+            column = hessenberg[:j + 2, j]
+            column[:] = projections.get() if hasattr(projections, "get") else projections
+            if not np.isfinite(column).all():
+                return solution, False, matvecs, np.inf
+            h_next = column[-1]
+
+            for i in range(j):
+                a, b = column[i:i + 2]
+                c, s = cosines[i], sines[i]
+                column[i:i + 2] = (c * a + s * b, -s * a + c * b)
+            radius = np.hypot(column[j], h_next)
+            if radius == 0.0:
+                # The operator supplied no new direction for this residual.
+                return solution, False, matvecs, beta / rhs_norm
+            c, s = column[j] / radius, h_next / radius
+            cosines[j], sines[j] = c, s
+            column[j:j + 2] = (radius, 0.0)
+            rotated_rhs[j:j + 2] = (c * rotated_rhs[j], -s * rotated_rhs[j])
+            rel_res = abs(rotated_rhs[j + 1]) / rhs_norm
+            if rel_res <= rtol or h_next == 0.0:
+                break
+            if j + 1 < steps:
+                basis[j + 1] = w / h_next
+
+        used = j + 1
+        weights = np.linalg.solve(hessenberg[:used, :used], rotated_rhs[:used])
+        solution += xp.asarray(weights) @ basis[:used]
+        if rel_res <= rtol or matvecs == max_iter:
+            break
+        residual = apply_precond(rhs - matvec(solution))
+        matvecs += 1
+        beta = float(xp.linalg.norm(residual))
+        rel_res = beta / rhs_norm
+
+    return solution, bool(rel_res <= rtol), matvecs, float(rel_res)
+
+
 class GPUDeePHF:
     """Evaluate DeePHF energy and its complete direct derivative on CUDA."""
 
@@ -694,9 +775,11 @@ class GPUDeePHF:
         GPU4PySCF Hessian().gen_vind and make_h1.
         """
         import cupy
-        from scipy.sparse.linalg import LinearOperator, gmres
 
-        tolerance, max_cycle, level_shift = self._solver_controls(options)
+        if "cphf_tolerance" not in options:
+            default_rtol = min(float(getattr(self.reference, "conv_tol_cpscf", 1.0e-10)), 1.0e-10)
+            options = {**options, "cphf_tolerance": default_rtol}
+        rtol, max_cycle, level_shift = self._solver_controls(options)
         coefficient = self.reference.mo_coeff
         occupation = self.reference.mo_occ
         mo_energy = self.reference.mo_energy
@@ -705,6 +788,7 @@ class GPUDeePHF:
             hessian.auxbasis_response = 1
         if self.reference_family in DFT_FAMILIES:
             hessian.grid_response = True
+        # make_h1 includes the moving-grid XC response in the nuclear perturbation.
         h1mo = hessian.make_h1(coefficient, occupation)
         vind = hessian.gen_vind(coefficient, occupation)
 
@@ -733,14 +817,14 @@ class GPUDeePHF:
 
         occ_idx = [o > 0 for o in occs]
         vir_idx = [~idx for idx in occ_idx]
-        nocc = [int(cupy.count_nonzero(idx).item()) for idx in occ_idx]
-        nvir = [int(cupy.count_nonzero(idx).item()) for idx in vir_idx]
         nmo = [int(c.shape[1]) for c in coeffs]
+        nocc = [int(cupy.count_nonzero(idx)) for idx in occ_idx]
+        nvir = [nm - no for nm, no in zip(nmo, nocc)]
         vo_sizes = [nv * no for nv, no in zip(nvir, nocc)]
         full_sizes = [nm * no for nm, no in zip(nmo, nocc)]
 
         rhs_blocks = []
-        diag_blocks = []
+        gap_blocks = []
         for s in range(len(coeffs)):
             c_occ = coeffs[s][:, occ_idx[s]]
             c_vir = coeffs[s][:, vir_idx[s]]
@@ -748,10 +832,11 @@ class GPUDeePHF:
             rhs_blocks.append((2.0 * weight * vo_v).ravel())
             e_occ = energies[s][occ_idx[s]]
             e_vir = energies[s][vir_idx[s]]
-            diag_blocks.append((e_vir[:, None] + level_shift - e_occ[None, :]).ravel())
+            gap_blocks.append((e_vir[:, None] - e_occ[None, :]).ravel())
 
         rhs_z = cupy.concatenate(rhs_blocks)
-        diag = cupy.concatenate(diag_blocks)
+        gaps = cupy.concatenate(gap_blocks)
+        diag = gaps + level_shift
         n_vo = int(rhs_z.size)
 
         def _embed_vo(vo_cp):
@@ -777,39 +862,37 @@ class GPUDeePHF:
                 oo_list.append(f_blk[occ_idx[s], :])
             return vo_list, oo_list
 
-        def _matvec(x_np):
-            x_cp = cupy.asarray(x_np, dtype=cupy.float64)
-            full_out = vind(_embed_vo(x_cp))
-            vo_list, _ = _extract_blocks(full_out)
-            vx = cupy.concatenate([v.ravel() for v in vo_list])
-            return cupy.asnumpy(diag * x_cp + vx - level_shift * x_cp)
+        def _apply_response(x_cp):
+            vo_list, oo_list = _extract_blocks(vind(_embed_vo(x_cp)))
+            return gaps * x_cp + cupy.concatenate([v.ravel() for v in vo_list]), oo_list
 
-        rhs_np = cupy.asnumpy(rhs_z)
-        norm = float(np.linalg.norm(rhs_np))
-        if norm == 0.0 or n_vo == 0:
-            z_cp = cupy.zeros_like(rhs_z)
-        else:
-            diag_np = cupy.asnumpy(cupy.maximum(cupy.abs(diag), 1e-3))
-            op = LinearOperator((n_vo, n_vo), matvec=_matvec, dtype=np.float64)
-            prec = LinearOperator((n_vo, n_vo), matvec=lambda x: x / diag_np, dtype=np.float64)
-            rtol = min(tolerance, 1e-10)
-            z_np, status = gmres(
-                op,
-                rhs_np / norm,
-                M=prec,
-                rtol=rtol,
-                atol=0.0,
-                restart=40,
-                maxiter=max(max_cycle, 200),
+        def _matvec_cp(x_cp):
+            return _apply_response(x_cp)[0]
+
+        diag_safe = cupy.where(
+            cupy.abs(diag) >= 1.0e-3, diag, cupy.where(diag >= 0.0, 1.0e-3, -1.0e-3)
+        )
+        total_max_iter = max(max_cycle, 200)
+        z_cp, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
+            _matvec_cp, rhs_z, lambda x: x / diag_safe, cupy,
+            rtol=rtol, max_iter=total_max_iter, restart=min(total_max_iter, n_vo),
+        )
+        if not converged or not bool(cupy.isfinite(z_cp).all()):
+            raise DeePHFCapabilityError(
+                f"GPU scalar Z-vector GMRES failed (matvecs={matvecs}, "
+                f"relative preconditioned residual={rel_res:.3e}, rtol={rtol:.3e})"
             )
-            if status != 0:
-                raise DeePHFCapabilityError(
-                    f"GPU scalar Z-vector GMRES did not converge (status={status})"
-                )
-            z_cp = cupy.asarray(z_np * norm, dtype=cupy.float64)
 
-        # Single vind(z) call gives the OO induced potential Pi_OO(z)
-        _, pi_oo_list = _extract_blocks(vind(_embed_vo(z_cp)))
+        # The OO contraction already needs vind(z). Its VO block also checks
+        # the true preconditioned residual without an extra Hessian application.
+        az_cp, pi_oo_list = _apply_response(z_cp)
+        residual_norm = cupy.linalg.norm((rhs_z - az_cp) / diag_safe)
+        target_norm = rtol * cupy.linalg.norm(rhs_z / diag_safe)
+        if not bool(residual_norm <= target_norm):
+            raise DeePHFCapabilityError(
+                f"GPU scalar Z-vector GMRES residual {float(residual_norm):.3e} "
+                f"exceeds target {float(target_norm):.3e} after {matvecs} matvecs"
+            )
 
         grad_resp = cupy.zeros((self.mol.natm, 3), dtype=cupy.float64)
         offset = 0
@@ -831,6 +914,7 @@ class GPUDeePHF:
             grad_resp += 0.5 * cupy.einsum("ij,bxij->bx", pi_oo_list[s], s1_oo)
 
         self._operation_counts["gpu_zvector_solves"] = 1
+        self._operation_counts["gpu_zvector_matvecs"] = int(matvecs)
         return grad_resp
 
     def _analytic_gradient(

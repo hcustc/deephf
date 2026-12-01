@@ -13,6 +13,7 @@ from deepks.deephf.capabilities import DeePHFCapabilityError
 from deepks.deephf.contracts import RootContinuityError
 from deepks.deephf.gpu_method import (
     GPUDeePHF,
+    _gpu_preconditioned_gmres,
     build_gpu_df_ks_reference,
     gpu_reference_family,
 )
@@ -143,6 +144,167 @@ def test_gpu_zvector_driver_forwards_backend_and_options():
     method._analytic_gradient.assert_called_once_with(
         [1], backend="zvector", response_options={"max_cycle": 30}
     )
+
+
+@pytest.mark.parametrize("diagonal", [[1., 2., 3.], [1.e-4, -5.e-4, 1.]])
+def test_gpu_gmres_matches_dense_solution(diagonal):
+    matrix = np.diag(diagonal) @ np.array([[1., .2, 0.], [.1, 1., .1], [0., .2, 1.]])
+    rhs = np.array([1., -.5, .25])
+    safe = np.copysign(np.maximum(np.abs(diagonal), 1.e-3), diagonal)
+    x, converged, calls, rel_res = _gpu_preconditioned_gmres(
+        matrix.__matmul__, rhs, lambda v: v / safe, np, rtol=1.e-12, max_iter=3
+    )
+    assert converged and 0 < calls <= 3 and rel_res <= 1.e-12
+    np.testing.assert_allclose(x, np.linalg.solve(matrix, rhs), atol=1.e-10, rtol=0)
+    assert np.linalg.norm((rhs - matrix @ x) / safe) <= 1.e-12 * np.linalg.norm(rhs / safe)
+
+
+def test_gpu_gmres_exceeds_40_steps_without_restart():
+    # With a source at the first site, each Krylov step reaches just one
+    # more site of this chain. The exact solution has support at all 55.
+    size = 55
+    offdiag = np.ones(size - 1)
+    matrix = 2 * np.eye(size) - np.diag(offdiag, 1) - np.diag(offdiag, -1)
+    rhs = np.eye(size)[0]
+    matvec = Mock(side_effect=matrix.__matmul__)
+    x, converged, calls, rel_res = _gpu_preconditioned_gmres(
+        matvec, rhs, lambda v: v / 2, np, rtol=1.e-10, max_iter=200
+    )
+    assert converged and rel_res <= 1.e-10
+    assert 45 < calls == matvec.call_count <= size
+    np.testing.assert_allclose(x, np.linalg.solve(matrix, rhs), atol=1.e-10, rtol=0)
+
+
+@pytest.mark.parametrize("budget", [3, 100])
+def test_gpu_gmres_explicit_restarts_respect_matvec_budget(budget):
+    matrix = np.diag([1., 2., 3., 4.])
+    rhs = np.ones(4)
+    matvec = Mock(side_effect=matrix.__matmul__)
+    x, converged, calls, rel_res = _gpu_preconditioned_gmres(
+        matvec, rhs, lambda v: v, np, rtol=1.e-12, max_iter=budget, restart=2
+    )
+    actual = np.linalg.norm(rhs - matrix @ x) / np.linalg.norm(rhs)
+    assert calls == matvec.call_count <= budget
+    assert converged == (budget == 100)
+    if converged:
+        assert calls > 4
+    else:
+        assert calls == budget
+    np.testing.assert_allclose(rel_res, actual, atol=1.e-15, rtol=1.e-12)
+
+
+@pytest.mark.parametrize("rhs,calls", [([0., 0.], 0), ([3., 0.], 1)])
+def test_gpu_gmres_zero_rhs_and_happy_breakdown(rhs, calls):
+    matvec = Mock(side_effect=lambda v: 2 * v)
+    x, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
+        matvec, np.array(rhs), lambda v: v, np, rtol=1.e-12, max_iter=1
+    )
+    assert converged and rel_res == 0. and matvecs == matvec.call_count == calls
+    np.testing.assert_array_equal(x, np.array(rhs) / 2)
+
+
+def _mock_zvector_method(monkeypatch, occupation, energy, vind):
+    """Use identity MOs and fixed nuclear perturbations to isolate the GPU response."""
+    monkeypatch.setitem(sys.modules, "cupy", np)
+    method = GPUDeePHF.__new__(GPUDeePHF)
+    restricted = occupation.ndim == 1
+    method.reference_family = "rks" if restricted else "uks"
+    nmo = occupation.shape[-1]
+    rng = np.random.default_rng(41)
+    h1 = [rng.normal(size=(1, 3, nmo, np.count_nonzero(o))) for o in np.atleast_2d(occupation)]
+    hessian = Mock()
+    hessian.make_h1.return_value = h1[0] if restricted else h1
+    hessian.gen_vind.return_value = vind
+    method.reference = SimpleNamespace(
+        mol=SimpleNamespace(natm=1), with_df=True, Hessian=lambda: hessian,
+        mo_coeff=np.eye(nmo) if restricted else np.stack([np.eye(nmo)] * 2),
+        mo_occ=occupation, mo_energy=energy,
+    )
+    method._overlap_mo_derivative_restricted = lambda coeff, occ, shape: np.zeros(shape)
+    method._operation_counts = {}
+    return method
+
+
+@pytest.mark.parametrize("restricted", [True, False], ids=["rks", "uks"])
+def test_gpu_zvector_merged_gradient_matches_member_mean(monkeypatch, restricted):
+    occupation = np.array([2, 0, 0]) if restricted else np.array([[1, 1, 0], [1, 0, 0]])
+    energy = np.array([0., -5.e-4, .8] if restricted else [[-.4, 0., -5.e-4], [0., .2, .8]])
+    rng = np.random.default_rng(47)
+    size = 3 * np.count_nonzero(occupation)
+    coupling = rng.normal(scale=.01, size=(size, size))
+    coupling += coupling.T
+    method = _mock_zvector_method(monkeypatch, occupation, energy, lambda x: x @ coupling)
+    potentials = rng.normal(size=(3, *occupation.shape, 3))
+    members = [method._zvector_response_gradient(p, {}) for p in potentials]
+    merged = method._zvector_response_gradient(potentials.mean(axis=0), {})
+    assert np.linalg.norm(merged) > 0.
+    np.testing.assert_allclose(merged, np.mean(members, axis=0), atol=1.e-11, rtol=0)
+    assert method.operation_counts["gpu_zvector_solves"] == 1
+    assert method.operation_counts["gpu_zvector_matvecs"] > 0
+    hessian = method.reference.Hessian()
+    assert hessian.auxbasis_response == 1 and hessian.grid_response is True
+    hessian.make_h1.assert_called_with(method.reference.mo_coeff, occupation)
+
+
+def test_gpu_zvector_preserves_sign_when_flooring_small_gaps(monkeypatch):
+    # The induced response makes the physical operator exactly the signed,
+    # floored diagonal. Its preconditioned form should take a single step.
+    occupation = np.array([2, 0, 0, 0])
+    energy = np.array([0., -5.e-4, 1.e-4, .5])
+    method = _mock_zvector_method(monkeypatch, occupation, energy,
+                                  lambda x: x * [0., -5.e-4, 9.e-4, 0.])
+    potential = np.ones((4, 4))
+    gradient = method._zvector_response_gradient(potential, {})
+    assert method.operation_counts["gpu_zvector_matvecs"] == 1
+    shifted = method._zvector_response_gradient(potential, {"level_shift": .1})
+    np.testing.assert_allclose(shifted, gradient, atol=1.e-10, rtol=0)
+
+
+@pytest.mark.parametrize(("reference_tol", "options", "splitting", "steps"), [
+    (None, {}, 5.e-11, 1),
+    (1.e-6, {}, 5.e-8, 2),
+    (1.e-12, {}, 5.e-11, 2),
+    (1.e-12, {"cphf_tolerance": 1.e-6}, 5.e-8, 1),
+])
+def test_gpu_zvector_tolerance_selection(monkeypatch, reference_tol, options, splitting, steps):
+    # The first-step relative residual is approximately half the splitting.
+    method = _mock_zvector_method(monkeypatch, np.array([2, 0, 0]), np.array([0., 1., 1.]),
+                                  lambda x: x * [0., 0., splitting])
+    if reference_tol is not None:
+        method.reference.conv_tol_cpscf = reference_tol
+    method._zvector_response_gradient(np.ones((3, 3)), options)
+    assert method.operation_counts["gpu_zvector_matvecs"] == steps
+
+
+@pytest.mark.parametrize("bad_value", [np.nan, 0.], ids=["nonfinite", "nonzero-residual"])
+def test_gpu_zvector_rejects_invalid_solution_flagged_converged(monkeypatch, bad_value):
+    method = _mock_zvector_method(monkeypatch, np.array([2, 0]), np.array([0., 1.]),
+                                  lambda x: np.zeros_like(x))
+    monkeypatch.setattr("deepks.deephf.gpu_method._gpu_preconditioned_gmres",
+                        Mock(return_value=(np.array([bad_value]), True, 1, 0.)))
+    with pytest.raises(DeePHFCapabilityError, match="Z-vector GMRES"):
+        method._zvector_response_gradient(np.ones((2, 2)), {})
+
+
+def test_gpu_zvector_raises_when_matvec_budget_is_exhausted(monkeypatch):
+    # max_cycle=1 still allows the production minimum of 200 matvecs.
+    nvo = 201
+    occupation = np.zeros(nvo + 1)
+    occupation[0] = 2
+    energy = np.full(nvo + 1, 2.)
+    energy[0] = 0.
+
+    def vind(x):
+        induced = np.zeros_like(x)
+        induced[:, 1:-1] -= x[:, 2:]
+        induced[:, 2:] -= x[:, 1:-1]
+        return induced
+
+    method = _mock_zvector_method(monkeypatch, occupation, energy, vind)
+    potential = np.zeros((nvo + 1, nvo + 1))
+    potential[0, 1] = potential[1, 0] = 1.
+    with pytest.raises(DeePHFCapabilityError, match="matvecs=200"):
+        method._zvector_response_gradient(potential, {"max_cycle": 1})
 
 
 @pytest.mark.parametrize(
