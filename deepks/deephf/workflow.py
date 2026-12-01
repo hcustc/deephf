@@ -40,7 +40,9 @@ from .unrestricted_reference import (
     uks_reference_fingerprint,
 )
 from .gpu_method import (
+    DFT_FAMILIES,
     GPU_METHOD_CLASSES,
+    build_gpu_df_ks_reference,
     gpu_reference_family,
     is_gpu_reference,
 )
@@ -136,12 +138,14 @@ def make_deephf(
     adjoint_options=None,
 ):
     """Construct the exact public DeePHF method matching a native reference."""
-    if isinstance(model, SpinEnergyModel):
-        _check_spin_projector(model, projector_basis)
-        if response_options or adjoint_options:
-            raise ValueError("custom response options are unsupported for spin gradients")
-        return DFSpinDeePHF(reference, model, device="cpu" if device is None else device)
     family = gpu_reference_family(reference)
+    spin_model = isinstance(model, SpinEnergyModel)
+    if spin_model:
+        _check_spin_projector(model, projector_basis)
+        if family is None:
+            if response_options or adjoint_options:
+                raise ValueError("custom response options are unsupported for spin gradients")
+            return DFSpinDeePHF(reference, model, device="cpu" if device is None else device)
     method_class = (
         GPU_METHOD_CLASSES.get(family)
         if family is not None
@@ -149,7 +153,7 @@ def make_deephf(
     )
     if method_class is None:
         raise TypeError("the reference type has no strict DeePHF method")
-    if projector_basis is None and model is not None:
+    if projector_basis is None and model is not None and not spin_model:
         projector_basis = model._pbas
     return method_class(
         reference,
@@ -173,14 +177,50 @@ def _gpu_force_sources(mode, model, backend, scf_backend, density_fit, energy_on
     return {}
 
 
+def _uses_gpu_df_ks(family, density_fit, scf_backend, scf_device):
+    return (
+        density_fit and isinstance(family, str) and family.lower() in DFT_FAMILIES
+        and scf_backend in (None, "gpu4pyscf") and scf_device in (None, "cuda")
+    )
+
+
+def _build_gpu_df_ks(
+    molecule, family, *, auxbasis, scf_args, dft_args, dm0, initial_reference, verbose,
+):
+    """Forward the supported public DFT and convergence controls to the native builder."""
+    controls = {}
+    for args, supported in (
+        (dft_args, {"xc", "disp", "atom_grid"}),
+        (scf_args, {"conv_tol", "conv_tol_grad", "max_cycle"}),
+    ):
+        if args is not None:
+            unknown = sorted(set(args) - supported)
+            if unknown:
+                raise ValueError("unsupported GPU DF-KS controls: " + ", ".join(unknown))
+            controls.update(args)
+    return build_gpu_df_ks_reference(
+        molecule, unrestricted=family.lower() == "uks",
+        auxbasis="def2-svp-jkfit" if auxbasis is None else auxbasis,
+        dm0=dm0, initial_reference=initial_reference, verbose=verbose, **controls,
+    )
+
+
 def _reference_builder(
-    model, density_fit, energy_only, *, scf_backend, scf_device, auxbasis, density_only=False, gpu_sources=None,
+    model, density_fit, energy_only, *, scf_backend, scf_device, auxbasis,
+    family=None, density_only=False, gpu_sources=None,
 ):
     """Select a solver before SCF, keeping the conventional GPU workflow as its default."""
     spin_model = isinstance(model, SpinEnergyModel)
     bare_energy = model is None and energy_only
     if spin_model and not energy_only and not density_fit:
         raise ValueError("spin forces require density_fit=True (--density-fit)")
+    if _uses_gpu_df_ks(family, density_fit, scf_backend, scf_device):
+        if gpu_sources is not None:
+            raise ValueError("gpu_derivatives modes require the DF-HF force path")
+        return partial(
+            build_reference, density_fit=True, auxbasis=auxbasis,
+            scf_backend=scf_backend, scf_device=scf_device,
+        )
     if density_fit and not (spin_model or bare_energy):
         raise ValueError("density_fit requires a SpinCorrNet checkpoint or a bare HF energy")
     if spin_model or density_fit or scf_backend is not None:
@@ -208,6 +248,11 @@ def build_reference(
     initial_reference=None,
 ):
     """Converge a conventional GPU reference or transport the selected HF engine's root."""
+    if _uses_gpu_df_ks(family, density_fit, scf_backend, scf_device):
+        return _build_gpu_df_ks(
+            molecule, family, auxbasis=auxbasis, scf_args=scf_args,
+            dft_args=dft_args, dm0=dm0, initial_reference=initial_reference, verbose=verbose,
+        )
     if density_fit or scf_backend is not None:
         return build_spin_reference(
             molecule, family, density_fit=density_fit, auxbasis=auxbasis, scf_args=scf_args,
@@ -346,6 +391,7 @@ def evaluate_molecule(
     auxbasis=None,
     scf_backend=None,
     scf_device=None,
+    dm0=None,
     initial_reference=None,
     gpu_derivatives=None,
 ):
@@ -355,7 +401,7 @@ def evaluate_molecule(
     sources = _gpu_force_sources(gpu_derivatives, model, backend, scf_backend, density_fit, energy_only)
     build = _reference_builder(
         model, density_fit, energy_only, scf_backend=scf_backend, scf_device=scf_device,
-        auxbasis=auxbasis, density_only=True, gpu_sources=sources,
+        auxbasis=auxbasis, family=family, density_only=True, gpu_sources=sources,
     )
     reference = build(
         molecule,
@@ -364,6 +410,7 @@ def evaluate_molecule(
         dft_args=dft_args,
         initial_reference=initial_reference,
         verbose=verbose,
+        dm0=dm0,
     )
     if isinstance(reference, HFState):
         correction = 0.0
@@ -406,9 +453,10 @@ def _evaluate_reference(
     gpu_derivatives=None, native_gpu=None,
 ):
     """Evaluate one already converged native reference without rebuilding it."""
-    if energy_only and model is None and not is_gpu_reference(reference):
+    native_gpu_reference = is_gpu_reference(reference)
+    if energy_only and model is None and not native_gpu_reference:
         return _state_energies(reference.e_tot, 0.0)
-    if isinstance(model, SpinEnergyModel):
+    if isinstance(model, SpinEnergyModel) and not native_gpu_reference:
         model.eval()
         if energy_only:
             _check_spin_projector(model, projector_basis)
@@ -461,12 +509,13 @@ def _evaluate_reference(
 
 
 def _reference_state_fingerprint(reference) -> str:
-    if is_gpu_reference(reference):
+    family = gpu_reference_family(reference)
+    if family is not None:
         from .contracts import update_digest
         import hashlib
 
         digest = hashlib.sha256()
-        update_digest(digest, gpu_reference_family(reference))
+        update_digest(digest, family)
         update_digest(digest, getattr(reference, "xc", None))
         update_digest(digest, getattr(reference, "_deepks_dft_args", None))
         update_digest(digest, float(reference.e_tot))
@@ -710,7 +759,7 @@ def main(
     sources = _gpu_force_sources(gpu_derivatives, model, backend, scf_backend, density_fit, energy_only)
     build = _reference_builder(
         model, density_fit, energy_only, scf_backend=scf_backend, scf_device=scf_device,
-        auxbasis=auxbasis, gpu_sources=sources,
+        auxbasis=auxbasis, family=reference, gpu_sources=sources,
     )
     mol_args = {} if mol_args is None else dict(mol_args)
     outputs = []

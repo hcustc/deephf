@@ -19,7 +19,11 @@ from pyscf import gto
 
 from deepks.gpu import as_numpy
 
-from .contracts import RootContinuityError
+from .contracts import (
+    RootContinuityError,
+    occupied_coefficients,
+    occupied_subspace_overlaps,
+)
 
 
 def compute_uno_diagnostics(mol: gto.Mole, density, spin: int) -> dict:
@@ -57,6 +61,24 @@ def compute_uno_diagnostics(mol: gto.Mole, density, spin: int) -> dict:
     }
 
 
+def compute_spin_square(reference) -> float:
+    """Report spin contamination for spin-resolved references, including singlets."""
+    if np.asarray(as_numpy(reference.mo_occ)).ndim == 2 or int(reference.mol.spin) != 0:
+        return float(reference.spin_square()[0])
+    return 0.0
+
+
+def compute_state_diagnostics(reference, *, lam_min=None) -> dict:
+    """Compute one state's diagnostics with unrounded spin for continuity checks."""
+    return {
+        "s2": compute_spin_square(reference),
+        "uno": compute_uno_diagnostics(
+            reference.mol, reference.make_rdm1(), int(reference.mol.spin)
+        ),
+        "lam_min": lam_min,
+    }
+
+
 def occupied_subspace_min_sigma(
     mol_prev: gto.Mole,
     mo_prev,
@@ -65,27 +87,10 @@ def occupied_subspace_min_sigma(
     mo_curr,
     occ_curr,
 ) -> float:
-    """Minimum singular value of cross-geometry occupied-orbital overlap matrix."""
-    s12 = gto.intor_cross("int1e_ovlp", mol_prev, mol_curr)
-    c0 = np.asarray(as_numpy(mo_prev), dtype=np.float64)
-    c1 = np.asarray(as_numpy(mo_curr), dtype=np.float64)
-    o0 = np.asarray(as_numpy(occ_prev), dtype=np.float64)
-    o1 = np.asarray(as_numpy(occ_curr), dtype=np.float64)
-
-    if o0.ndim == 1:
-        blocks = [(c0[:, o0 > 0], c1[:, o1 > 0])]
-    else:
-        blocks = [(c0[s][:, o0[s] > 0], c1[s][:, o1[s] > 0]) for s in range(2)]
-
-    min_sv = 1.0
-    for ca, cb in blocks:
-        if ca.shape[1] == 0 or cb.shape[1] == 0:
-            continue
-        overlap_occ = ca.T @ s12 @ cb
-        sv = np.linalg.svd(overlap_occ, compute_uv=False)
-        if sv.size > 0:
-            min_sv = min(min_sv, float(sv.min()))
-    return round(min_sv, 5)
+    """Return the unrounded minimum overlap between equal-rank occupied spaces."""
+    previous = occupied_coefficients(mo_prev, occ_prev)
+    current = occupied_coefficients(mo_curr, occ_curr)
+    return float(min(occupied_subspace_overlaps(mol_prev, previous, mol_curr, current)))
 
 
 @dataclass
@@ -97,32 +102,34 @@ class StateTracker:
     max_pair_dev_warn: float = 0.15
     history: List[dict] = field(default_factory=list)
     _prev_mol: Optional[gto.Mole] = field(default=None, init=False, repr=False)
-    _prev_mo: Optional[np.ndarray] = field(default=None, init=False, repr=False)
-    _prev_occ: Optional[np.ndarray] = field(default=None, init=False, repr=False)
+    _prev_occupied: Optional[tuple[np.ndarray, ...]] = field(default=None, init=False, repr=False)
     _prev_s2: Optional[float] = field(default=None, init=False, repr=False)
 
     def record(self, reference, *, lam_min: Optional[float] = None, require_continuity: bool = False) -> dict:
         """Record a reference, optionally rejecting overlap or spin jumps before advancing history."""
         mol = reference.mol
-        dm = reference.make_rdm1()
-        spin = int(mol.spin)
-        uno = compute_uno_diagnostics(mol, dm, spin)
-        s2 = float(reference.spin_square()[0]) if spin != 0 else 0.0
-
-        min_sigma = None
-        if self._prev_mol is not None:
-            min_sigma = occupied_subspace_min_sigma(
-                self._prev_mol,
-                self._prev_mo,
-                self._prev_occ,
-                mol,
-                reference.mo_coeff,
-                reference.mo_occ,
-            )
-
+        current_occupied = occupied_coefficients(reference.mo_coeff, reference.mo_occ)
         warnings = []
-        if min_sigma is not None and min_sigma < self.min_sigma_warn:
-            warnings.append(f"root_switch(min_sigma_occ={min_sigma})")
+        min_sigma_raw = None
+        if self._prev_mol is not None:
+            prev_ranks = tuple(block.shape[1] for block in self._prev_occupied)
+            curr_ranks = tuple(block.shape[1] for block in current_occupied)
+            if prev_ranks != curr_ranks:
+                min_sigma_raw = 0.0
+                warnings.append(f"root_switch(occupied_rank_change={prev_ranks}->{curr_ranks})")
+                if require_continuity:
+                    raise RootContinuityError(warnings[0])
+            else:
+                overlaps = occupied_subspace_overlaps(
+                    self._prev_mol, self._prev_occupied, mol, current_occupied
+                )
+                min_sigma_raw = float(min(overlaps))
+                if min_sigma_raw < self.min_sigma_warn:
+                    warnings.append(f"root_switch(min_sigma_occ={min_sigma_raw})")
+
+        diagnostics = compute_state_diagnostics(reference, lam_min=lam_min)
+        s2 = diagnostics["s2"]
+        uno = diagnostics["uno"]
         if self._prev_s2 is not None and abs(s2 - self._prev_s2) > self.delta_s2_warn:
             warnings.append(f"s2_jump({self._prev_s2:.3f}->{s2:.3f})")
         if require_continuity and warnings:
@@ -133,24 +140,29 @@ class StateTracker:
             warnings.append(f"near_singular_hessian(lam_min={lam_min:.3g})")
 
         entry = {
+            **diagnostics,
             "step": len(self.history),
             "s2": round(s2, 5),
-            "uno": uno,
-            "min_sigma_occ": min_sigma,
-            "lam_min": round(float(lam_min), 6) if (lam_min is not None and np.isfinite(lam_min)) else None,
+            "min_sigma_occ": None if min_sigma_raw is None else round(min_sigma_raw, 5),
+            "lam_min": (
+                round(float(lam_min), 6)
+                if lam_min is not None and np.isfinite(lam_min)
+                else None
+            ),
             "warnings": warnings,
             "healthy": len(warnings) == 0,
         }
-        self.history.append(entry)
         self._prev_mol = mol.copy()
-        self._prev_mo = np.asarray(as_numpy(reference.mo_coeff), dtype=np.float64).copy()
-        self._prev_occ = np.asarray(as_numpy(reference.mo_occ), dtype=np.float64).copy()
+        self._prev_occupied = current_occupied
         self._prev_s2 = s2
+        self.history.append(entry)
         return entry
 
 
 __all__ = [
     "StateTracker",
+    "compute_spin_square",
+    "compute_state_diagnostics",
     "compute_uno_diagnostics",
     "occupied_subspace_min_sigma",
 ]

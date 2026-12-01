@@ -9,13 +9,14 @@ from pyscf import gto
 
 from deepks.gpu import as_numpy
 
+from .capabilities import DeePHFCapabilityError
 from .contracts import (
     RootContinuityError,
     occupied_coefficients,
     occupied_subspace_overlaps,
     validate_root_overlap_tolerance,
 )
-from .gpu_method import GPUDeePHF, gpu_reference_family
+from .gpu_method import DFT_FAMILIES, GPUDeePHF, build_gpu_df_ks_reference, gpu_reference_family
 from .pyscf_rhf_reference import _molecule_static_fingerprint
 
 
@@ -54,8 +55,6 @@ class GPUDeePHFGradientScanner:
     ):
         if not isinstance(method, GPUDeePHF):
             raise TypeError("the GPU scanner requires a GPUDeePHF method")
-        if backend != "direct":
-            raise ValueError("the GPU scanner requires the direct backend")
         scf_args = getattr(method.reference, "_deepks_scf_args", None)
         if scf_args is None:
             scf_args = {
@@ -82,18 +81,24 @@ class GPUDeePHFGradientScanner:
     ):
         if not isinstance(method, GPUDeePHF):
             raise TypeError("the GPU scanner requires a GPUDeePHF method")
-        if backend != "direct":
-            raise ValueError("the GPU scanner requires the direct backend")
+        if backend not in ("direct", "zvector"):
+            raise ValueError("the GPU scanner requires the direct or zvector backend")
         self.family = method.reference_family
+        self.dft_args = deepcopy(getattr(method.reference, "_deepks_dft_args", None))
+        self._df_ks_spec = deepcopy(getattr(method.reference, "_deepks_df_ks_spec", None))
+        if self._df_ks_spec is None and (
+            getattr(method.reference, "with_df", None) is not None
+            or (self.family in DFT_FAMILIES and self.dft_args is None)
+        ):
+            raise DeePHFCapabilityError(
+                "the GPU scanner requires a reference with reproducible DF or KS settings"
+            )
         self.model = method.model
         self.projector_basis = deepcopy(method._descriptor.projector_basis)
         self.device = method.device
         self.response_options = deepcopy(method.response_options)
         self.adjoint_options = deepcopy(method.adjoint_options)
         self.scf_args = {} if scf_args is None else dict(scf_args)
-        self.dft_args = deepcopy(
-            getattr(method.reference, "_deepks_dft_args", None)
-        )
         self.backend = backend
         self.backend_options = dict(backend_options or {})
         self.root_overlap_tolerance = validate_root_overlap_tolerance(
@@ -153,18 +158,27 @@ class GPUDeePHFGradientScanner:
     def _candidate_reference(self, molecule):
         if self._is_initial_geometry(molecule):
             return self._initial_method.reference, "existing_reference"
+        reference = self._build_reference(
+            molecule, dm0=self._anchor_density, previous_reference=self._anchor_reference
+        )
+        return reference, "previous_density"
+
+    def _build_reference(self, molecule, *, dm0, previous_reference):
+        """Rebuild the accepted Hamiltonian for a next or displaced geometry."""
+        if self._df_ks_spec is not None:
+            options = deepcopy(self._df_ks_spec)
+            options.pop("family")
+            return build_gpu_df_ks_reference(molecule, dm0=dm0, **options)
+
         from .workflow import build_reference
 
-        return (
-            build_reference(
-                molecule,
-                self.family,
-                scf_args=self.scf_args,
-                dft_args=deepcopy(self.dft_args),
-                dm0=self._anchor_density,
-                verbose=getattr(self._anchor_reference, "verbose", 0),
-            ),
-            "previous_density",
+        return build_reference(
+            molecule,
+            self.family,
+            scf_args=self.scf_args,
+            dft_args=deepcopy(self.dft_args),
+            dm0=dm0,
+            verbose=getattr(previous_reference, "verbose", 0),
         )
 
     def _root_evidence(self, reference, initial_guess_source):
@@ -354,15 +368,10 @@ class GPUDeePHFFiniteDifferenceScanner(GPUDeePHFGradientScanner):
         central_occupations,
         central_occupied,
     ) -> tuple[float, float]:
-        from .workflow import build_reference, make_deephf
+        from .workflow import make_deephf
 
-        reference = build_reference(
-            molecule,
-            self.family,
-            scf_args=self.scf_args,
-            dft_args=deepcopy(self.dft_args),
-            dm0=central_density,
-            verbose=getattr(central_reference, "verbose", 0),
+        reference = self._build_reference(
+            molecule, dm0=central_density, previous_reference=central_reference
         )
         if gpu_reference_family(reference) != self.family:
             raise GPUDeePHFScannerError(
