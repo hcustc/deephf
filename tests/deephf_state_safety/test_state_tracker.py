@@ -1,6 +1,7 @@
 """CPU regressions for electronic-state diagnostics and GPU driver contracts."""
 
 import json
+import re
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -14,6 +15,7 @@ from deepks.deephf.contracts import RootContinuityError
 from deepks.deephf.gpu_method import (
     GPUDeePHF,
     _gpu_preconditioned_gmres,
+    _recover_gpu_df_ks,
     build_gpu_df_ks_reference,
     gpu_reference_family,
 )
@@ -331,7 +333,8 @@ def gpu_ks_factories(monkeypatch):
 
 
 @pytest.mark.parametrize("spin", [0, 1])
-def test_gpu_df_ks_builder_forwards_settings(gpu_ks_factories, spin):
+def test_gpu_df_ks_builder_forwards_settings(gpu_ks_factories, spin, monkeypatch, capsys):
+    monkeypatch.setenv("DEEPHF_SCF_DEBUG", "1")
     mol = SimpleNamespace(spin=spin)
     factory = gpu_ks_factories[spin]
     mf = factory.return_value.density_fit.return_value
@@ -352,6 +355,10 @@ def test_gpu_df_ks_builder_forwards_settings(gpu_ks_factories, spin):
     factory.assert_called_once_with(mol, xc="pbe")
     factory.return_value.density_fit.assert_called_once_with(auxbasis="weigend")
     mf.kernel.assert_called_once_with(dm0=seed)
+    mf.get_init_guess.assert_not_called()
+    mf.to_cpu.assert_not_called()
+    mf.get_grad.assert_not_called()
+    assert capsys.readouterr().err == ""
     assert mf.grids.atom_grid == (30, 110) and mf.grids.prune is None
     assert (mf.disp, mf.conv_tol, mf.conv_tol_grad, mf.max_cycle) == (
         "d3bj",
@@ -371,10 +378,12 @@ def test_gpu_df_ks_builder_rejects_unconverged_reference(gpu_ks_factories):
     mf.newton.assert_not_called()
 
 
-@pytest.mark.parametrize("stationary", [True, False])
-def test_shifted_convergence_requires_a_physical_gradient(gpu_ks_factories, stationary):
+@pytest.mark.parametrize("stationary_guess", ["current", "fresh", None])
+def test_shifted_convergence_requires_a_physical_gradient(gpu_ks_factories, stationary_guess):
     mf = gpu_ks_factories[1].return_value.density_fit.return_value
     mf.level_shift, mf.diis_start_cycle, mf.e_tot = 0., 1, -10.
+    mf.newton.return_value.converged = False
+    mf.newton.return_value.mo_coeff = None
     shifts = []
 
     def oscillatory_kernel(dm0):
@@ -383,7 +392,8 @@ def test_shifted_convergence_requires_a_physical_gradient(gpu_ks_factories, stat
 
     def residual(*args):
         assert mf.level_shift == mf.damp == 0.
-        return [1e-8 if stationary and shifts[-1] == 0.05 else 1e-3]
+        guess = "fresh" if mf.get_init_guess.called else "current"
+        return [1e-8 if stationary_guess == guess and shifts[-1] == 0.05 else 1e-3]
 
     mf.kernel.side_effect = oscillatory_kernel
     mf.get_grad.side_effect = residual
@@ -391,18 +401,307 @@ def test_shifted_convergence_requires_a_physical_gradient(gpu_ks_factories, stat
     mf.energy_tot.return_value = mf.e_tot
     mf.canonicalize.return_value = (np.arange(2), np.eye(2))
     mol = SimpleNamespace(spin=1)
-    if stationary:
+    schedule = [0.5, 0.2, 0.05, 0.]
+    if stationary_guess:
         assert build_gpu_df_ks_reference(mol) is mf
-        assert shifts == [0., 0.5, 0.2, 0.05]
-        assert mf.converged and mf.diis_start_cycle == 1
+        assert shifts == [0.] + (schedule if stationary_guess == "fresh" else []) + schedule[:3]
+        assert mf.converged
         mf.canonicalize.assert_called_once()
-        mf.newton.assert_not_called()
+        assert mf.newton.call_count == int(stationary_guess == "fresh")
     else:
         with pytest.raises(DeePHFCapabilityError, match="failed to converge"):
             build_gpu_df_ks_reference(mol, soscf_fallback=False)
-        assert shifts == [0., 0.5, 0.2, 0.05, 0.]
+        assert shifts == [0.] + schedule * 2
         assert not mf.converged
         mf.canonicalize.assert_not_called()
+    if stationary_guess != "current":
+        mf.get_init_guess.assert_called_once_with()
+        assert mf.kernel.call_args_list[5].kwargs["dm0"] is mf.get_init_guess.return_value
+    assert (mf.level_shift, mf.damp, mf.diis_start_cycle, mf.max_cycle) == (0., 0., 1, 150)
+
+
+def test_annealing_restores_controls_after_kernel_errors(gpu_ks_factories, monkeypatch, capsys):
+    monkeypatch.setenv("DEEPHF_SCF_DEBUG", "1")
+    mf = gpu_ks_factories[1].return_value.density_fit.return_value
+    mf.diis_start_cycle, mf.max_cycle = 3, 17
+    mf.kernel.side_effect = np.linalg.LinAlgError("invalid seed")
+    with pytest.raises(DeePHFCapabilityError, match="fresh guess: invalid seed"):
+        _recover_gpu_df_ks(mf, soscf_fallback=False)
+    assert mf.kernel.call_count == 2
+    assert not mf.converged
+    assert (mf.level_shift, mf.damp, mf.diis_start_cycle, mf.max_cycle) == (0., 0., 3, 17)
+    current, fresh = capsys.readouterr().err.splitlines()
+    for label, line in (("current", current), ("fresh", fresh)):
+        assert line.startswith(f"[SCF] GPU {label} ")
+        assert "converged=False e_tot=n/a residual=n/a dt=" in line
+        assert line.endswith("error=LinAlgError")
+
+
+@pytest.mark.parametrize("fresh_min", [0.001, 0.01, 0.1], ids=["improved", "tied", "worse"])
+def test_fresh_annealing_retries_gpu_newton_only_on_improvement(gpu_ks_factories, fresh_min):
+    mf = gpu_ks_factories[1].return_value.density_fit.return_value
+    mf.diis_start_cycle, mf.max_cycle = 2, 19
+    # Encode each trial's residual in its mock orbital coefficient. Both
+    # schedules end with a poorer iterate than the best one they produced.
+    trials = iter([0.2, 0.01, 0.25, 0.3, 0.2, fresh_min, 0.25, 0.3])
+    events = []
+
+    def kernel(dm0):
+        mf.mo_coeff = np.array([next(trials)])
+        mf.converged = False
+        events.append(("anneal", mf.level_shift))
+
+    mf.kernel.side_effect = kernel
+    mf.get_grad.side_effect = lambda coeff, occ, fock: coeff
+    sys.modules["cupy"].linalg.norm = np.linalg.norm
+    mf.get_init_guess.side_effect = lambda: events.append("fresh")
+    nr = mf.newton.return_value
+    nr.converged = False
+    nr.mo_coeff = None
+    nr.kernel.side_effect = lambda coeff, occ: events.append(("Newton", float(coeff[0])))
+
+    def to_cpu():
+        events.append("CPU")
+        raise RuntimeError("no CPU backend")
+
+    mf.to_cpu.side_effect = to_cpu
+    with pytest.raises(DeePHFCapabilityError, match="no CPU backend"):
+        _recover_gpu_df_ks(mf, soscf_fallback=True)
+    schedule = [("anneal", shift) for shift in (0.5, 0.2, 0.05, 0.)]
+    expected = [*schedule, ("Newton", 0.01), "fresh", *schedule]
+    if fresh_min < 0.01:
+        expected.append(("Newton", fresh_min))
+    assert events == [*expected, "CPU"]
+    assert (mf.level_shift, mf.damp, mf.diis_start_cycle, mf.max_cycle) == (0., 0., 2, 19)
+
+
+@pytest.mark.parametrize("first_polish_converges", [True, False])
+def test_shifted_scf_immediately_polishes_a_near_stationary_root(
+        gpu_ks_factories, monkeypatch, capsys, first_polish_converges):
+    monkeypatch.setenv("DEEPHF_SCF_DEBUG", "1")
+    mf = gpu_ks_factories[1].return_value.density_fit.return_value
+    mf.diis_start_cycle, mf.max_cycle = 2, 31
+    mf.conv_tol, mf.conv_tol_grad, mf.e_tot = 1e-10, 1e-6, -10.
+    mf.energy_tot.return_value = mf.e_tot
+    mf.canonicalize.side_effect = lambda coeff, occ, **kw: (np.zeros(1), coeff)
+    sys.modules["cupy"].asarray = np.asarray
+    sys.modules["cupy"].linalg.norm = np.linalg.norm
+    mf.get_grad.side_effect = lambda coeff, occ, fock: coeff
+    events = []
+
+    def anneal(dm0):
+        events.append(("anneal", mf.level_shift))
+        mf.mo_coeff, mf.mo_occ = np.array([1e-5]), np.ones(1)
+        mf.converged = True
+
+    nr = mf.newton.return_value
+    nr.e_tot, nr.mo_occ = mf.e_tot, np.ones(1)
+
+    def polish(coeff, occ):
+        assert mf.level_shift == mf.damp == 0.
+        events.append(("SOSCF", float(coeff[0])))
+        nr.converged = first_polish_converges or nr.kernel.call_count > 1
+        nr.mo_coeff = np.array([1.5e-7 if nr.converged else 2e-6])
+
+    mf.kernel.side_effect = anneal
+    nr.kernel.side_effect = polish
+    _recover_gpu_df_ks(mf, soscf_fallback=True)
+    expected = [("anneal", 0.5), ("SOSCF", 1e-5)]
+    if not first_polish_converges:
+        # The first Newton solve hit its limit but improved the determinant.
+        expected.extend([("anneal", 0.2), ("SOSCF", 2e-6)])
+    assert events == expected
+    assert mf.converged and mf.max_cycle == 31
+    mf.get_init_guess.assert_not_called()
+    mf.to_cpu.assert_not_called()
+    mf.canonicalize.assert_called_once()
+    trace = capsys.readouterr().err.splitlines()
+    assert "residual=1.000e-05" in trace[0] and "rejected de=0.000e+00" in trace[0]
+    assert "GPU SOSCF (current shift=0.5)" in trace[1]
+
+
+@pytest.mark.parametrize("improving_seed", ["ADIIS", "EDIIS"])
+def test_cpu_seed_triggers_gpu_polish_only_after_improvement(
+        gpu_ks_factories, monkeypatch, capsys, improving_seed):
+    monkeypatch.setenv("DEEPHF_SCF_DEBUG", "1")
+    mf = gpu_ks_factories[1].return_value.density_fit.return_value
+    mf.diis_start_cycle, mf.max_cycle = 1, 21
+    mf.conv_tol, mf.conv_tol_grad, mf.e_tot = 1e-10, 1e-6, -10.
+    mf.energy_tot.return_value = mf.e_tot
+    mf.canonicalize.side_effect = lambda coeff, occ, **kw: (np.zeros(1), coeff)
+    cp = sys.modules["cupy"]
+    cp.asarray, cp.asnumpy, cp.linalg.norm = np.asarray, np.asarray, np.linalg.norm
+    mf.get_grad.side_effect = lambda coeff, occ, fock: coeff
+    events = []
+
+    def kernel(dm0):
+        if isinstance(dm0, np.ndarray):
+            events.append(("refine", float(dm0[0])))
+            mf.mo_coeff, mf.converged = dm0, True
+        else:
+            mf.mo_coeff, mf.converged = np.array([1e-3]), False
+        mf.mo_occ = np.ones(1)
+
+    nr = mf.newton.return_value
+    nr.e_tot, nr.mo_occ = mf.e_tot, np.ones(1)
+
+    def polish(coeff, occ):
+        events.append(("SOSCF", float(coeff[0])))
+        nr.converged = float(coeff[0]) == 4.25e-6
+        nr.mo_coeff = np.array([1.5e-7]) if nr.converged else None
+
+    def seeds(cpu, dm, errors):
+        for label in ("ADIIS", "EDIIS"):
+            events.append(label)
+            residual = 4.25e-6 if label == improving_seed else 1e-3
+            yield label, np.array([residual]), None
+        pytest.fail("GPU polishing should finish recovery before another CPU seed")
+
+    monkeypatch.setattr("deepks.deephf.gpu_method._cpu_ks_seeds", seeds)
+    mf.kernel.side_effect = kernel
+    nr.kernel.side_effect = polish
+    _recover_gpu_df_ks(mf, soscf_fallback=True)
+    expected = [("SOSCF", 1e-3)]
+    if improving_seed == "EDIIS":
+        expected.extend(["ADIIS", ("refine", 1e-3)])
+    assert events == [*expected, improving_seed, ("refine", 4.25e-6), ("SOSCF", 4.25e-6)]
+    assert mf.converged and mf.max_cycle == 21
+    mf.to_cpu.return_value.newton.assert_not_called()
+    mf.canonicalize.assert_called_once()
+    trace = capsys.readouterr().err.splitlines()
+    assert f"GPU refinement from CPU {improving_seed}" in trace[-2]
+    assert f"GPU SOSCF (CPU {improving_seed})" in trace[-1]
+
+
+@pytest.mark.parametrize("setting", [None, "0", "true", "1"])
+def test_recovery_debug_reports_stationarity_only_when_enabled(gpu_ks_factories, monkeypatch,
+                                                              capsys, setting):
+    if setting is None:
+        monkeypatch.delenv("DEEPHF_SCF_DEBUG", raising=False)
+    else:
+        monkeypatch.setenv("DEEPHF_SCF_DEBUG", setting)
+    mf = gpu_ks_factories[1].return_value.density_fit.return_value
+    mf.diis_start_cycle, mf.max_cycle = 2, 21
+    mf.conv_tol, mf.conv_tol_grad = 1e-10, 1e-6
+    mf.e_tot = -10.
+    mf.kernel.side_effect = lambda dm0: setattr(mf, "converged", True)
+    mf.energy_tot.side_effect = [-9.875, -10.]
+    mf.get_grad.side_effect = [[0.01], [1e-8]]
+    sys.modules["cupy"].linalg.norm = np.linalg.norm
+    mf.canonicalize.return_value = (np.arange(2), np.eye(2))
+    _recover_gpu_df_ks(mf, soscf_fallback=True)
+    assert mf.converged and mf.e_tot == -10. and mf.max_cycle == 21
+    mf.canonicalize.assert_called_once()
+    assert mf.get_grad.call_count == 2
+    out, err = capsys.readouterr()
+    assert out == ""
+    if setting != "1":
+        assert err == ""
+        return
+    rejected, accepted = err.splitlines()
+    assert re.fullmatch(r"\[SCF\] GPU current shift=0\.5 damp=0\.5 converged=True e_tot=-10\.0 "
+                        r"residual=1\.000e-02 dt=\d+\.\d+s rejected de=1\.250e-01 "
+                        r"grad_tol=1\.000e-06", rejected)
+    assert "shift=0.2 damp=0.25 converged=True" in accepted
+    assert "residual=1.000e-08" in accepted and "rejected" not in accepted
+
+
+@pytest.mark.parametrize("accepted_stage", ["GPU SOSCF", "ADIIS", "EDIIS", "Fermi 0.01", "Fermi 0.002"])
+def test_gpu_soscf_before_bounded_cpu_seed_refinements(gpu_ks_factories, monkeypatch, capsys,
+                                                       accepted_stage):
+    # Real CPU mixers and fixed-spin smearing; a CPU UKS stands in for the
+    # target so its integer occupations and physical verification are observable.
+    mol = gto.M(atom="H 0 0 0; H 0 0 1.4; H 1.3 0 0", spin=1, basis="sto-3g", verbose=0)
+    cpu = dft.UKS(mol, xc="lda,vwn").density_fit()
+    cpu.grids.level, cpu.chkfile = 0, None
+    cpu.conv_tol, cpu.conv_tol_grad = 1e-10, 1e-6
+    expected_energy = cpu.kernel()
+    mf = cpu.copy()
+    mf.max_cycle, mf.converged = 31, False
+    mf.to_cpu = Mock(return_value=cpu)
+    gpu_nr = Mock(converged=(accepted_stage == "GPU SOSCF"),
+                  mo_coeff=cpu.mo_coeff if accepted_stage == "GPU SOSCF" else None,
+                  mo_occ=cpu.mo_occ, e_tot=expected_energy)
+    mf.newton = Mock(return_value=gpu_nr)
+    cpu.newton = Mock()
+    order = Mock()
+    order.attach_mock(gpu_nr.kernel, "gpu_soscf")
+    order.attach_mock(mf.to_cpu, "to_cpu")
+    mf.canonicalize = Mock(wraps=mf.canonicalize)
+    cp = sys.modules["cupy"]
+    cp.asnumpy, cp.asarray, cp.linalg.norm = np.asarray, np.asarray, np.linalg.norm
+    stages, refinements, annealing = [], [], []
+    if accepted_stage == "Fermi 0.002":
+        monkeypatch.setenv("DEEPHF_SCF_DEBUG", "1")
+    real_kernel = type(cpu).kernel
+
+    def cpu_kernel(solver, dm0):
+        energy = real_kernel(solver, dm0=dm0)
+        sigma = getattr(solver, "sigma", None)
+        label = f"Fermi {sigma}" if sigma else solver.DIIS.__name__
+        stages.append((label, sigma, solver.level_shift, solver.damp, solver.max_cycle,
+                       getattr(solver, "fix_spin", None), dm0, solver.make_rdm1()))
+        return energy
+
+    def target_kernel(dm0):
+        if not stages:
+            annealing.append((mf.level_shift, mf.max_cycle))
+            mf.converged = False  # Exhaust both target DIIS schedules.
+            return
+        label = stages[-1][0]
+        refinements.append((label, dm0, mf.level_shift, mf.damp))
+        # PySCF relaxes its final-cycle convergence thresholds. Solve the CPU
+        # stand-in to tighter tolerances so we can select the first passing seed.
+        with lib.temporary_env(mf, conv_tol=1e-12, conv_tol_grad=1e-8):
+            real_kernel(mf, dm0=dm0)
+        if label != accepted_stage:
+            mf.e_tot += 0.1  # A solver convergence flag cannot bypass verification.
+
+    monkeypatch.setattr(type(cpu), "kernel", cpu_kernel)
+    mf.kernel = target_kernel
+    _recover_gpu_df_ks(mf, soscf_fallback=True)
+
+    schedule = [(0.5, 60), (0.2, 60), (0.05, 60), (0., 100)]
+    assert annealing == schedule * (1 if accepted_stage == "GPU SOSCF" else 2)
+    assert gpu_nr.max_cycle == 60
+    cpu.newton.assert_not_called()
+    assert mf.converged and mf.max_cycle == 31
+    mf.canonicalize.assert_called_once()
+    if accepted_stage == "GPU SOSCF":
+        gpu_nr.kernel.assert_called_once()
+        mf.to_cpu.assert_not_called()
+        assert not stages and not refinements
+        return
+    events = [event[0] for event in order.mock_calls]
+    assert events[:2] == ["gpu_soscf", "to_cpu"]
+    assert all(event == "gpu_soscf" for event in events[2:])
+    labels = ["ADIIS", "EDIIS", "Fermi 0.01", "Fermi 0.002"]
+    expected = labels[:labels.index(accepted_stage) + 1]
+    assert [s[0] for s in stages] == [r[0] for r in refinements] == expected
+    for label, dm, shift, damp in refinements:
+        assert shift == damp == 0.
+        np.testing.assert_array_equal(dm, [s[-1] for s in stages if s[0] == label][-1])
+    assert stages[0][2:5] == (0., 0., 50)
+    if len(stages) > 1:
+        assert stages[1][2:5] == (0., 0., 50)
+        np.testing.assert_array_equal(stages[1][-2], stages[0][-1])
+    for stage, previous, sigma in zip(stages[2:], stages[1:], (0.01, 0.002)):
+        assert stage[1:6] == (sigma, 0., 0., 50, True)
+        np.testing.assert_array_equal(stage[-2], previous[-1])
+    np.testing.assert_array_equal(mf.mo_occ, mf.mo_occ.round())
+    np.testing.assert_array_equal(mf.mo_occ.sum(axis=1), mol.nelec)
+    np.testing.assert_allclose(mf.e_tot, expected_energy, atol=1e-9, rtol=0)
+    if accepted_stage == "Fermi 0.002":
+        lines = [line for line in capsys.readouterr().err.splitlines()
+                 if not line.startswith("[SCF] GPU SOSCF (CPU ")]
+        assert "GPU SOSCF (current)" in lines[4]
+        assert "GPU fresh" in lines[5]
+        labels = ("ADIIS", "EDIIS", "Fermi smearing (sigma=0.01)", "Fermi smearing (sigma=0.002)")
+        assert len(lines) == 9 + 2 * len(labels)
+        for seed, refine, label in zip(lines[9::2], lines[10::2], labels):
+            assert seed.startswith(f"[SCF] CPU {label} converged=")
+            assert refine.startswith(f"[SCF] GPU refinement from CPU {label} converged=")
+            assert "residual=n/a" not in seed and "residual=n/a" not in refine
 
 
 @pytest.mark.parametrize(("spin", "energy_mismatch"), [(0, False), (1, False), (1, True)])
@@ -428,9 +727,14 @@ def test_cpu_soscf_recovery_uses_physical_fock_on_target(gpu_ks_factories, spin,
     orbitals[:, indices] = orbitals[:, indices] @ np.array(
         [[np.cos(angle), -np.sin(angle)], [np.sin(angle), np.cos(angle)]]
     )
+    orbitals_before_recovery = mf.mo_coeff.copy()
     mf.converged = False
     mf.kernel = Mock()  # Exercise the path where every DIIS retry fails.
-    mf.newton = Mock(side_effect=NotImplementedError("GPU solver unavailable"))
+    gpu_nr = Mock(converged=False, mo_coeff=None)
+    mf.newton = Mock(return_value=gpu_nr)
+    cpu_nr = cpu.newton()
+    cpu_nr.kernel = Mock(wraps=cpu_nr.kernel)
+    cpu.newton = Mock(return_value=cpu_nr)
     mf.to_cpu = Mock(return_value=cpu)
     gpu_ks_factories[spin].return_value.density_fit.return_value = mf
     cp = sys.modules["cupy"]
@@ -441,11 +745,17 @@ def test_cpu_soscf_recovery_uses_physical_fock_on_target(gpu_ks_factories, spin,
         mf.energy_tot = Mock(return_value=expected_energy + 1e-7)
         with pytest.raises(DeePHFCapabilityError, match="failed unshifted GPU verification"):
             build_gpu_df_ks_reference(mol, **options)
-        assert not mf.converged
+        assert not mf.converged and mf.max_cycle == 150
+        assert (gpu_nr.max_cycle, cpu_nr.max_cycle, cpu_nr.ah_max_cycle) == (60, 15, 12)
         return
     result = build_gpu_df_ks_reference(mol, **options)
     assert result is mf and result.converged and result.level_shift == result.damp == 0.
     mf.to_cpu.assert_called_once()
+    assert (gpu_nr.max_cycle, cpu_nr.max_cycle, cpu_nr.ah_max_cycle) == (60, 15, 12)
+    np.testing.assert_array_equal(gpu_nr.kernel.call_args_list[0].args[0], orbitals_before_recovery)
+    coeff, occ = cpu_nr.kernel.call_args.args
+    fock = result.get_fock(dm=result.make_rdm1(coeff, occ))
+    assert np.linalg.norm(result.get_grad(coeff, occ, fock)) < 1e-5
     np.testing.assert_allclose(result.e_tot, expected_energy, atol=1e-10, rtol=0)
     fock = result.get_fock(dm=result.make_rdm1())
     residual = result.get_grad(result.mo_coeff, result.mo_occ, fock)

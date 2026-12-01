@@ -5,6 +5,9 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import copy
 from numbers import Real
+import os
+import sys
+from time import perf_counter
 
 import numpy as np
 import torch
@@ -78,7 +81,43 @@ def gpu_reference_family(reference) -> str | None:
     return None
 
 
-def _accept_stationary_gpu_ks(mf, coeff, occ, solver_energy):
+@contextmanager
+def _ks_stage(name, solver):
+    """Time one recovery stage and reuse its measured gradient when tracing."""
+    metrics = {}
+    if os.environ.get("DEEPHF_SCF_DEBUG") != "1":
+        yield metrics
+        return
+
+    start = perf_counter()
+    try:
+        yield metrics
+    except Exception as exc:
+        print(f"[SCF] {name} converged=False e_tot=n/a residual=n/a "
+              f"dt={perf_counter() - start:.2f}s error={type(exc).__name__}",
+              file=sys.stderr, flush=True)
+        raise
+    else:
+        elapsed = perf_counter() - start
+        solver = metrics.get("solver", solver)
+        converged = metrics.get("converged", solver.converged)
+        residual = metrics.get("residual")
+        if residual is None:
+            # Seed solvers (including finite-temperature SCF) have their own
+            # orbital gradient. Evaluate it only when a trace was requested.
+            try:
+                grad = solver.get_grad(solver.mo_coeff, solver.mo_occ,
+                                       solver.get_fock(dm=solver.make_rdm1()))
+                residual = float(np.linalg.norm(as_numpy(grad)))
+            except Exception:
+                residual = None  # A backend may not expose this diagnostic.
+        norm = "n/a" if residual is None else f"{residual:.3e}"
+        rejection = metrics.get("rejection", "")
+        print(f"[SCF] {name} converged={converged} e_tot={solver.e_tot} "
+              f"residual={norm} dt={elapsed:.2f}s{rejection}", file=sys.stderr, flush=True)
+
+
+def _accept_stationary_gpu_ks(mf, coeff, occ, solver_energy, *, metrics=None):
     """Install a converged candidate only if it solves the physical GPU problem."""
     import cupy as cp
 
@@ -88,8 +127,17 @@ def _accept_stationary_gpu_ks(mf, coeff, occ, solver_energy):
     fock = mf.get_fock(h1e=hcore, vhf=veff, dm=dm)
     energy = float(mf.energy_tot(dm=dm, h1e=hcore, vhf=veff))
     residual = float(cp.linalg.norm(mf.get_grad(coeff, occ, fock)))
+    if metrics is not None:
+        metrics["residual"] = residual
     grad_tol = mf.conv_tol**0.5 if mf.conv_tol_grad is None else mf.conv_tol_grad
-    if not (abs(energy - float(solver_energy)) <= mf.conv_tol and residual <= grad_tol):
+    de = abs(energy - float(solver_energy))
+    if not (de <= mf.conv_tol and residual <= grad_tol):
+        if os.environ.get("DEEPHF_SCF_DEBUG") == "1":
+            if metrics is not None:
+                metrics["rejection"] = f" rejected de={de:.3e} grad_tol={grad_tol:.3e}"
+            else:
+                print(f"[SCF] root rejected de={de:.3e} residual={residual:.3e} "
+                      f"grad_tol={grad_tol:.3e}", file=sys.stderr, flush=True)
         return False
 
     # The Z-vector denominators need the unshifted orbital energies. Rotating
@@ -99,63 +147,180 @@ def _accept_stationary_gpu_ks(mf, coeff, occ, solver_energy):
     return True
 
 
+def _cpu_ks_seeds(cpu, dm, errors):
+    """Generate unshifted energy-DIIS and finite-temperature seeds for GPU refinement."""
+    from pyscf.scf import addons, diis
+
+    solver = cpu.copy()
+    solver.max_cycle = 50
+    solver.level_shift = solver.damp = 0.0
+    solver.diis = True  # Give each kernel a fresh DIIS history.
+    solver.diis_start_cycle = 5
+    for mixer in (diis.ADIIS, diis.EDIIS):
+        solver.DIIS = mixer
+        try:
+            with _ks_stage(f"CPU {mixer.__name__}", solver):
+                solver.kernel(dm0=dm)
+                dm = solver.make_rdm1()
+        except Exception as exc:
+            errors.append(f"CPU {mixer.__name__}: {exc}")
+            continue
+        yield mixer.__name__, dm, (solver.mo_coeff, solver.mo_occ)
+
+    # Keep fractional occupations off both the target and the CPU Newton solver.
+    # Separate Fermi levels preserve the alpha/beta populations of a doublet.
+    try:
+        thermal = addons.smearing_(cpu.copy(), sigma=0.01, method="fermi",
+                                   fix_spin=bool(cpu.mol.spin))
+        thermal.diis, thermal.DIIS = True, diis.CDIIS
+        thermal.max_cycle = solver.max_cycle
+        for sigma in (0.01, 0.002):
+            thermal.sigma = sigma
+            label = f"Fermi smearing (sigma={sigma})"
+            with _ks_stage(f"CPU {label}", thermal):
+                thermal.kernel(dm0=dm)
+                dm = thermal.make_rdm1()
+            yield label, dm, None
+    except Exception as exc:
+        errors.append(f"CPU Fermi smearing: {exc}")
+
+
 def _recover_gpu_df_ks(mf, soscf_fallback):
-    """Anneal DIIS or use SOSCF to seed a stationary root on the original GPU reference."""
+    """Recover on the original integer-occupation GPU reference at full tolerance."""
     import cupy as cp
 
-    original_start = mf.diis_start_cycle
-    dm = mf.make_rdm1()
-    last_converged = None
-    for shift, damp in ((0.5, 0.5), (0.2, 0.25), (0.05, 0.1), (0.0, 0.0)):
-        # GPU4PySCF damps only the early cycles before DIIS starts.
-        mf.diis_start_cycle = 5 if shift else original_start
-        mf.level_shift, mf.damp = shift, damp
-        mf.kernel(dm0=dm)
-        mf.level_shift = mf.damp = 0.0
-        mf.diis_start_cycle = original_start
-        if mf.converged:
-            last_converged = (mf.mo_coeff, mf.mo_occ)
-            if _accept_stationary_gpu_ks(mf, *last_converged, mf.e_tot):
-                return
-        # Retain the last converged seed if a smaller shift reintroduces oscillations.
-        if mf.converged or last_converged is None:
-            dm = mf.make_rdm1()
-
-    mf.converged = False
+    original_start, original_cycles = mf.diis_start_cycle, mf.max_cycle
     errors = []
-    if soscf_fallback:
-        coeff, occ = last_converged or (mf.mo_coeff, mf.mo_occ)
-        for backend in ("GPU", "CPU"):
-            try:
-                ref = mf if backend == "GPU" else mf.to_cpu()
+    best_orbitals = (mf.mo_coeff, mf.mo_occ)
+    best_residual = float("inf")
+    last_gpu_soscf_residual = float("inf")
+
+    def remember_seed(coeff, occ, residual=None):
+        # Rank integer determinants from either backend on the same unshifted
+        # GPU Fock. An unconverged iterate can still be a good Newton seed.
+        nonlocal best_orbitals, best_residual
+        if residual is None:
+            dm = mf.make_rdm1(coeff, occ)
+            residual = float(cp.linalg.norm(mf.get_grad(coeff, occ, mf.get_fock(dm=dm))))
+        if residual < best_residual:
+            best_orbitals, best_residual = (coeff, occ), residual
+        return residual
+
+    def verified_gpu_iterate(metrics):
+        metrics["converged"] = mf.converged
+        if mf.converged and _accept_stationary_gpu_ks(mf, mf.mo_coeff, mf.mo_occ, mf.e_tot,
+                                                      metrics=metrics):
+            return True
+        mf.converged = False
+        if soscf_fallback:
+            metrics["residual"] = remember_seed(mf.mo_coeff, mf.mo_occ, metrics.get("residual"))
+        return False
+
+    def refine_on_gpu(dm, label):
+        mf.max_cycle = 100
+        with _ks_stage(f"GPU refinement from {label}", mf) as metrics:
+            mf.kernel(dm0=dm)
+            return verified_gpu_iterate(metrics)
+
+    def try_soscf(ref, backend, label):
+        try:
+            with _ks_stage(label, ref) as metrics:
                 nr = ref.newton()
-                nr.max_cycle = 60
-                nr.conv_tol, nr.conv_tol_grad = mf.conv_tol, mf.conv_tol_grad
-                if backend == "CPU":
-                    nr.kernel(cp.asnumpy(coeff), cp.asnumpy(occ))
+                metrics["solver"] = nr
+                coeff, occ = best_orbitals
+                if backend == "GPU":
+                    nr.max_cycle = 60
                 else:
-                    nr.kernel(coeff, occ)
-            except Exception as exc:
-                # SOSCF support depends on the backend and functional.
-                errors.append(f"{backend} SOSCF: {type(exc).__name__}: {exc}")
-                continue
-            if not nr.converged:
-                errors.append(f"{backend} SOSCF did not converge")
-                continue
-            newton_coeff, newton_occ = cp.asarray(nr.mo_coeff), cp.asarray(nr.mo_occ)
-            if _accept_stationary_gpu_ks(mf, newton_coeff, newton_occ, nr.e_tot):
-                return
-            # A CPU solution can differ slightly on the GPU quadrature. Use it
-            # as a guess, then check the refined GPU solution at full tolerance.
-            mf.kernel(dm0=mf.make_rdm1(newton_coeff, newton_occ))
-            if mf.converged and _accept_stationary_gpu_ks(mf, mf.mo_coeff, mf.mo_occ, mf.e_tot):
-                return
-            mf.converged = False
+                    nr.max_cycle, nr.ah_max_cycle = 15, 12
+                    coeff, occ = cp.asnumpy(coeff), cp.asnumpy(occ)
+                nr.conv_tol, nr.conv_tol_grad = mf.conv_tol, mf.conv_tol_grad
+                nr.kernel(coeff, occ)
+                if not nr.converged:
+                    errors.append(f"{backend} SOSCF did not converge")
+                    # A cycle-limited Newton run can still improve the next seed.
+                    if nr.mo_coeff is not None and nr.mo_occ is not None:
+                        metrics["residual"] = remember_seed(cp.asarray(nr.mo_coeff),
+                                                            cp.asarray(nr.mo_occ))
+                    return False
+                coeff, occ = cp.asarray(nr.mo_coeff), cp.asarray(nr.mo_occ)
+                if _accept_stationary_gpu_ks(mf, coeff, occ, nr.e_tot, metrics=metrics):
+                    return True
+                remember_seed(coeff, occ, metrics["residual"])
+            # Refine on the target grid before discarding a converged Newton root.
+            if refine_on_gpu(mf.make_rdm1(coeff, occ), label):
+                return True
             errors.append(f"{backend} SOSCF root failed unshifted GPU verification")
-    message = f"GPU DF-KS({mf.xc}) SCF failed to converge"
-    if errors:
-        message += ": " + "; ".join(errors)
-    raise DeePHFCapabilityError(message)
+        except Exception as exc:
+            errors.append(f"{backend} SOSCF: {type(exc).__name__}: {exc}")
+        return False
+
+    def polish_on_gpu(label):
+        nonlocal last_gpu_soscf_residual
+        if best_residual < last_gpu_soscf_residual:
+            last_gpu_soscf_residual = best_residual
+            return try_soscf(mf, "GPU", label)
+        return False
+
+    try:
+        for label, initial_density in (("current", mf.make_rdm1), ("fresh", mf.get_init_guess)):
+            try:
+                dm = initial_density()
+                last_converged_dm = None
+                for shift, damp in ((0.5, 0.5), (0.2, 0.25), (0.05, 0.1), (0., 0.)):
+                    with _ks_stage(f"GPU {label} shift={shift} damp={damp}", mf) as metrics:
+                        mf.max_cycle = 60 if shift else 100
+                        mf.diis_start_cycle = 5 if shift else original_start
+                        mf.level_shift, mf.damp = shift, damp
+                        try:
+                            mf.kernel(dm0=dm)
+                        finally:
+                            mf.level_shift = mf.damp = 0.
+                            mf.diis_start_cycle = original_start
+                        was_converged = mf.converged
+                        if was_converged:
+                            last_converged_dm = mf.make_rdm1()
+                        if verified_gpu_iterate(metrics):
+                            return
+                    if (soscf_fallback and was_converged and best_residual <= 1e-5
+                            and polish_on_gpu(f"GPU SOSCF ({label} shift={shift})")):
+                        return
+                    dm = mf.make_rdm1() if last_converged_dm is None else last_converged_dm
+            except Exception as exc:
+                errors.append(f"GPU {label} guess: {exc}")
+            if soscf_fallback and polish_on_gpu(f"GPU SOSCF ({label})"):
+                return
+
+        if soscf_fallback:
+            cpu = None
+            try:
+                cpu = mf.to_cpu()
+                dm = cp.asnumpy(mf.make_rdm1(*best_orbitals))
+                for label, seed_dm, orbitals in _cpu_ks_seeds(cpu, dm, errors):
+                    try:
+                        if orbitals is not None:
+                            remember_seed(*map(cp.asarray, orbitals))
+                        if refine_on_gpu(cp.asarray(seed_dm), f"CPU {label}"):
+                            return
+                        if polish_on_gpu(f"GPU SOSCF (CPU {label})"):
+                            return
+                        errors.append(f"CPU {label} seed did not yield a stationary GPU root")
+                    except Exception as exc:
+                        errors.append(f"GPU refinement from CPU {label}: {exc}")
+            except Exception as exc:
+                errors.append(f"CPU seed generation: {exc}")
+
+            if cpu is not None and try_soscf(cpu, "CPU", "CPU SOSCF"):
+                return
+        message = f"GPU DF-KS({mf.xc}) SCF failed to converge"
+        if errors:
+            message += ": " + "; ".join(errors)
+        raise DeePHFCapabilityError(message)
+    except BaseException:
+        mf.converged = False
+        raise
+    finally:
+        mf.level_shift = mf.damp = 0.
+        mf.diis_start_cycle, mf.max_cycle = original_start, original_cycles
 
 
 def build_gpu_df_ks_reference(
@@ -187,9 +352,7 @@ def build_gpu_df_ks_reference(
 
     mf.kernel(dm0=dm0)
     if not mf.converged:
-        mf.max_cycle = max(max_cycle, 200)
         _recover_gpu_df_ks(mf, soscf_fallback)
-        mf.max_cycle = max_cycle
     cp.cuda.Stream.null.synchronize()
     return mf
 
