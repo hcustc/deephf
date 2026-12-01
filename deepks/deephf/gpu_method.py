@@ -25,6 +25,7 @@ from deepks.model.model import (
     CorrNet,
     corrnet_is_shell_permutation_invariant,
 )
+from deepks.model.spin import SpinEnergyModel
 
 from .capabilities import (
     DeePHFCapabilityError,
@@ -33,6 +34,7 @@ from .capabilities import (
     validate_model_output,
 )
 from .driver import validate_atom_indices
+from .state_tracker import StateTracker, compute_uno_diagnostics
 
 
 GPU_REFERENCE_TYPES = {
@@ -58,11 +60,138 @@ SUPPORTED_RESPONSE_OPTIONS = frozenset(
 
 
 def gpu_reference_family(reference) -> str | None:
-    """Return the family of an exact GPU4PySCF molecular reference."""
-    qualified_name = (
-        f"{type(reference).__module__}.{type(reference).__qualname__}"
-    )
-    return GPU_REFERENCE_TYPES.get(qualified_name)
+    """Return the family of a GPU4PySCF molecular reference (including DF-RHF/UHF/RKS/UKS)."""
+    candidates = [reference]
+    if hasattr(reference, "undo_df"):
+        try:
+            candidates.append(reference.undo_df())
+        except Exception:
+            pass
+    for obj in candidates:
+        qualified_name = f"{type(obj).__module__}.{type(obj).__qualname__}"
+        if qualified_name in GPU_REFERENCE_TYPES:
+            return GPU_REFERENCE_TYPES[qualified_name]
+    for cls in type(reference).__mro__:
+        qualified_name = f"{cls.__module__}.{cls.__qualname__}"
+        if qualified_name in GPU_REFERENCE_TYPES:
+            return GPU_REFERENCE_TYPES[qualified_name]
+    return None
+
+
+def _accept_stationary_gpu_ks(mf, coeff, occ, solver_energy):
+    """Install a converged candidate only if it solves the physical GPU problem."""
+    import cupy as cp
+
+    dm = mf.make_rdm1(coeff, occ)
+    hcore = mf.get_hcore()
+    veff = mf.get_veff(mf.mol, dm)
+    fock = mf.get_fock(h1e=hcore, vhf=veff, dm=dm)
+    energy = float(mf.energy_tot(dm=dm, h1e=hcore, vhf=veff))
+    residual = float(cp.linalg.norm(mf.get_grad(coeff, occ, fock)))
+    grad_tol = mf.conv_tol**0.5 if mf.conv_tol_grad is None else mf.conv_tol_grad
+    if not (abs(energy - float(solver_energy)) <= mf.conv_tol and residual <= grad_tol):
+        return False
+
+    # The Z-vector denominators need the unshifted orbital energies. Rotating
+    # within the occupied and virtual spaces leaves the checked density intact.
+    mf.mo_energy, mf.mo_coeff = mf.canonicalize(coeff, occ, fock=fock)
+    mf.mo_occ, mf.e_tot, mf.converged = occ, energy, True
+    return True
+
+
+def _recover_gpu_df_ks(mf, soscf_fallback):
+    """Anneal DIIS or use SOSCF to seed a stationary root on the original GPU reference."""
+    import cupy as cp
+
+    original_start = mf.diis_start_cycle
+    dm = mf.make_rdm1()
+    last_converged = None
+    for shift, damp in ((0.5, 0.5), (0.2, 0.25), (0.05, 0.1), (0.0, 0.0)):
+        # GPU4PySCF damps only the early cycles before DIIS starts.
+        mf.diis_start_cycle = 5 if shift else original_start
+        mf.level_shift, mf.damp = shift, damp
+        mf.kernel(dm0=dm)
+        mf.level_shift = mf.damp = 0.0
+        mf.diis_start_cycle = original_start
+        if mf.converged:
+            last_converged = (mf.mo_coeff, mf.mo_occ)
+            if _accept_stationary_gpu_ks(mf, *last_converged, mf.e_tot):
+                return
+        # Retain the last converged seed if a smaller shift reintroduces oscillations.
+        if mf.converged or last_converged is None:
+            dm = mf.make_rdm1()
+
+    mf.converged = False
+    errors = []
+    if soscf_fallback:
+        coeff, occ = last_converged or (mf.mo_coeff, mf.mo_occ)
+        for backend in ("GPU", "CPU"):
+            try:
+                ref = mf if backend == "GPU" else mf.to_cpu()
+                nr = ref.newton()
+                nr.max_cycle = 60
+                nr.conv_tol, nr.conv_tol_grad = mf.conv_tol, mf.conv_tol_grad
+                if backend == "CPU":
+                    nr.kernel(cp.asnumpy(coeff), cp.asnumpy(occ))
+                else:
+                    nr.kernel(coeff, occ)
+            except Exception as exc:
+                # SOSCF support depends on the backend and functional.
+                errors.append(f"{backend} SOSCF: {type(exc).__name__}: {exc}")
+                continue
+            if not nr.converged:
+                errors.append(f"{backend} SOSCF did not converge")
+                continue
+            newton_coeff, newton_occ = cp.asarray(nr.mo_coeff), cp.asarray(nr.mo_occ)
+            if _accept_stationary_gpu_ks(mf, newton_coeff, newton_occ, nr.e_tot):
+                return
+            # A CPU solution can differ slightly on the GPU quadrature. Use it
+            # as a guess, then check the refined GPU solution at full tolerance.
+            mf.kernel(dm0=mf.make_rdm1(newton_coeff, newton_occ))
+            if mf.converged and _accept_stationary_gpu_ks(mf, mf.mo_coeff, mf.mo_occ, mf.e_tot):
+                return
+            mf.converged = False
+            errors.append(f"{backend} SOSCF root failed unshifted GPU verification")
+    message = f"GPU DF-KS({mf.xc}) SCF failed to converge"
+    if errors:
+        message += ": " + "; ".join(errors)
+    raise DeePHFCapabilityError(message)
+
+
+def build_gpu_df_ks_reference(
+    mol,
+    *,
+    xc: str = "wb97x",
+    disp: str | None = "d3bj",
+    auxbasis: str = "def2-svp-jkfit",
+    atom_grid: tuple[int, int] = (75, 302),
+    conv_tol: float = 1e-10,
+    conv_tol_grad: float | None = 1e-6,
+    max_cycle: int = 150,
+    dm0=None,
+    soscf_fallback: bool = True,
+):
+    """Build and converge a GPU4PySCF DF-RKS/UKS reference with robust SCF fallbacks."""
+    import cupy as cp
+    from gpu4pyscf.dft import rks as gpu_rks, uks as gpu_uks
+
+    cls = gpu_uks.UKS if int(mol.spin) != 0 else gpu_rks.RKS
+    mf = cls(mol, xc=xc).density_fit(auxbasis=auxbasis)
+    mf.grids.atom_grid = atom_grid
+    mf.grids.prune = None
+    if disp:
+        mf.disp = disp
+    mf.conv_tol = conv_tol
+    mf.conv_tol_grad = conv_tol_grad
+    mf.max_cycle = max_cycle
+
+    mf.kernel(dm0=dm0)
+    if not mf.converged:
+        mf.max_cycle = max(max_cycle, 200)
+        _recover_gpu_df_ks(mf, soscf_fallback)
+        mf.max_cycle = max_cycle
+    cp.cuda.Stream.null.synchronize()
+    return mf
 
 
 def is_gpu_reference(reference) -> bool:
@@ -127,18 +256,29 @@ class GPUDeePHF:
             model = model.to(self.device).eval()
         self.reference = reference
         self.model = model
+        self._is_spin_model = isinstance(self.model, SpinEnergyModel)
         if projector_basis is None:
-            projector_basis = getattr(model, "_pbas", None)
+            projector_basis = (
+                self.model.projector_basis
+                if self._is_spin_model
+                else getattr(model, "_pbas", None)
+            )
+        desc_device = "cpu" if self._is_spin_model else self.device
         self._descriptor = AtomicDensityDescriptor(
             reference.mol,
             projector_basis,
-            device=self.device,
+            device=desc_device,
         )
-        validate_model(
-            self.model,
-            self._descriptor.projector_basis,
-            self._descriptor.n_features,
-        )
+        if not self._is_spin_model:
+            validate_model(
+                self.model,
+                self._descriptor.projector_basis,
+                self._descriptor.n_features,
+            )
+        elif self.model.relative_cutoff_angstrom is not None:
+            raise DeePHFCapabilityError(
+                "relative-spin checkpoints support energy-only inference"
+            )
         self.response_options = _validate_response_options(response_options)
         self.adjoint_options = {} if adjoint_options is None else dict(adjoint_options)
         self.e_base = None
@@ -148,6 +288,8 @@ class GPUDeePHF:
         self._workspace = None
         self._descriptor_values = None
         self._sensitivity = None
+        self._spin_potential = None
+        self._spin_explicit = None
         self._density = None
         self._spin_density = None
         self._gradient = None
@@ -194,6 +336,16 @@ class GPUDeePHF:
     def _element_constant(self) -> float:
         if self.model is None:
             return 0.0
+        if self._is_spin_model:
+            from deepks.descriptor import descriptor_atom_indices
+
+            elements = [
+                int(self.mol.atom_charge(i)) for i in descriptor_atom_indices(self.mol)
+            ]
+            return _finite_real_scalar(
+                self.model.element_offset(elements),
+                "spin correction model element constant",
+            )
         getter = getattr(self.model, "get_elem_const", None)
         if getter is None:
             return 0.0
@@ -213,8 +365,81 @@ class GPUDeePHF:
             value = array.item()
         return _finite_real_scalar(value, "correction model element constant")
 
+    def _evaluate_spin_model(self) -> None:
+        """Evaluate SpinEnergyModel (SpinCorrNet/SpinEnsemble) & AO potential/explicit grads."""
+        spin_density_np = np.asarray(as_numpy(self.reference.make_rdm1()), dtype=np.float64)
+        total_density_np = spin_summed_ao_density(spin_density_np)
+        self._density = torch_from_array(total_density_np, device=self.device)
+        if spin_density_np.ndim == 3:
+            self._spin_density = torch_from_array(spin_density_np, device=self.device)
+
+        density = torch.as_tensor(spin_density_np, dtype=torch.float64).requires_grad_(True)
+        overlaps = tuple(o.detach().clone().requires_grad_(True) for o in self._descriptor.overlap_shells)
+        orig_overlaps = self._descriptor.overlap_shells
+        try:
+            self._descriptor.overlap_shells = overlaps
+            with torch.enable_grad():
+                features = self._descriptor.spin_features(density, self.mol.spin)
+                validate_differentiability(
+                    features[:, : self._descriptor.n_features].detach().cpu().numpy(),
+                    self._descriptor.shell_sizes,
+                    self._descriptor_rank_bound(),
+                    symmetric_function=bool(self.model.spectrum_tau),
+                    gap_atol=1e-13,
+                    gap_rtol=1e-12,
+                )
+                model_output = self.model(features.to(self.model.input_reference)).sum()
+                potential, *projector_slopes = torch.autograd.grad(
+                    model_output,
+                    (density, *overlaps),
+                    allow_unused=True,
+                )
+        finally:
+            self._descriptor.overlap_shells = orig_overlaps
+
+        if potential is None:
+            potential = torch.zeros_like(density)
+        explicit = np.zeros((self.mol.natm, 3), dtype=np.float64)
+        ao_atoms = np.repeat(
+            np.arange(self.mol.natm),
+            np.diff(self.mol.aoslice_by_atom()[:, 2:]).ravel(),
+        )
+        for slope, derivative in zip(
+            projector_slopes, self._descriptor.derivative_overlap_shells()
+        ):
+            if slope is None:
+                continue
+            product = derivative.numpy() * slope.detach().cpu().numpy()[None, ...]
+            np.add.at(
+                explicit,
+                list(self._descriptor.descriptor_atom_indices),
+                product.sum((1, 3)).T,
+            )
+            np.add.at(explicit, ao_atoms, -product.sum((2, 3)).T)
+
+        self._workspace = True
+        self._descriptor_values = features.detach()
+        self._sensitivity = torch.ones((1,), dtype=torch.float64)
+        self._spin_potential = potential.detach().cpu().numpy()
+        self._spin_explicit = explicit
+        self.e_base = _finite_real_scalar(
+            self.reference.e_tot,
+            "GPU4PySCF reference energy",
+        )
+        self.e_corr = _finite_real_scalar(
+            model_output.detach().item() + self._element_constant(),
+            "DeePHF spin correction energy",
+        )
+        self.e_tot = _finite_real_scalar(
+            self.e_base + self.e_corr,
+            "DeePHF total energy",
+        )
+
     def _evaluate_model(self) -> None:
         if self._workspace is not None:
+            return
+        if self._is_spin_model:
+            self._evaluate_spin_model()
             return
         spin_density = self.reference.make_rdm1()
         total_density = spin_summed_ao_density(spin_density)
@@ -373,13 +598,17 @@ class GPUDeePHF:
             responses.append(one_sided + one_sided.transpose(0, 1, 3, 2))
         return tuple(responses)
 
-    def _density_response(self, options):
+    def _density_response(self, options, *, return_spin_components: bool = False):
         import cupy
 
         tolerance, max_cycle, level_shift = self._solver_controls(options)
         coefficient = self.reference.mo_coeff
         occupation = self.reference.mo_occ
         hessian = self.reference.Hessian()
+        if getattr(self.reference, "with_df", None) is not None:
+            hessian.auxbasis_response = 1
+        if self.reference_family in DFT_FAMILIES:
+            hessian.grid_response = True
         h1mo = hessian.make_h1(coefficient, occupation)
         vind = hessian.gen_vind(coefficient, occupation)
         if self.reference_family in RESTRICTED_FAMILIES:
@@ -408,6 +637,8 @@ class GPUDeePHF:
             result = self._restricted_density_response(
                 coefficient, occupation, mo_response
             )
+            if return_spin_components:
+                return (result,)
         else:
             from gpu4pyscf.scf import ucphf
 
@@ -439,6 +670,9 @@ class GPUDeePHF:
             spin_response = self._unrestricted_density_response(
                 coefficient, occupation, mo_response
             )
+            if return_spin_components:
+                self._operation_counts["gpu_direct_response_solves"] = 1
+                return spin_response
             result = spin_response[0] + spin_response[1]
         if (
             result.shape
@@ -452,26 +686,196 @@ class GPUDeePHF:
         self._operation_counts["gpu_direct_response_solves"] = 1
         return result
 
-    def _analytic_gradient(self, atom_indices=None, response_options=None) -> np.ndarray:
+    def _zvector_response_gradient(self, potentials_cp, options):
+        """Single merged scalar Z-vector orbital-relaxation gradient on GPU.
+
+        Handles both restricted (1 potential matrix, w=2) and unrestricted
+        (2 spin potential matrices V_alpha, V_beta, w=1) references using
+        GPU4PySCF Hessian().gen_vind and make_h1.
+        """
+        import cupy
+        from scipy.sparse.linalg import LinearOperator, gmres
+
+        tolerance, max_cycle, level_shift = self._solver_controls(options)
+        coefficient = self.reference.mo_coeff
+        occupation = self.reference.mo_occ
+        mo_energy = self.reference.mo_energy
+        hessian = self.reference.Hessian()
+        if getattr(self.reference, "with_df", None) is not None:
+            hessian.auxbasis_response = 1
+        if self.reference_family in DFT_FAMILIES:
+            hessian.grid_response = True
+        h1mo = hessian.make_h1(coefficient, occupation)
+        vind = hessian.gen_vind(coefficient, occupation)
+
+        restricted = self.reference_family in RESTRICTED_FAMILIES
+        weight = 2.0 if restricted else 1.0
+        if restricted:
+            coeffs = (coefficient,)
+            occs = (occupation,)
+            energies = (mo_energy,)
+            h1s = (h1mo,)
+            s1s = (
+                self._overlap_mo_derivative_restricted(
+                    coefficient, occupation, h1mo.shape
+                ),
+            )
+            pots = (0.5 * (potentials_cp + potentials_cp.T),)
+        else:
+            coeffs = (coefficient[0], coefficient[1])
+            occs = (occupation[0], occupation[1])
+            energies = (mo_energy[0], mo_energy[1])
+            h1s = (h1mo[0], h1mo[1])
+            s1s = self._overlap_mo_derivative_unrestricted(
+                coefficient, occupation, (h1mo[0].shape, h1mo[1].shape)
+            )
+            pots = tuple(0.5 * (p + p.T) for p in potentials_cp)
+
+        occ_idx = [o > 0 for o in occs]
+        vir_idx = [~idx for idx in occ_idx]
+        nocc = [int(cupy.count_nonzero(idx).item()) for idx in occ_idx]
+        nvir = [int(cupy.count_nonzero(idx).item()) for idx in vir_idx]
+        nmo = [int(c.shape[1]) for c in coeffs]
+        vo_sizes = [nv * no for nv, no in zip(nvir, nocc)]
+        full_sizes = [nm * no for nm, no in zip(nmo, nocc)]
+
+        rhs_blocks = []
+        diag_blocks = []
+        for s in range(len(coeffs)):
+            c_occ = coeffs[s][:, occ_idx[s]]
+            c_vir = coeffs[s][:, vir_idx[s]]
+            vo_v = c_vir.T @ pots[s] @ c_occ
+            rhs_blocks.append((2.0 * weight * vo_v).ravel())
+            e_occ = energies[s][occ_idx[s]]
+            e_vir = energies[s][vir_idx[s]]
+            diag_blocks.append((e_vir[:, None] + level_shift - e_occ[None, :]).ravel())
+
+        rhs_z = cupy.concatenate(rhs_blocks)
+        diag = cupy.concatenate(diag_blocks)
+        n_vo = int(rhs_z.size)
+
+        def _embed_vo(vo_cp):
+            full_blocks = []
+            offset = 0
+            for s in range(len(coeffs)):
+                sz = vo_sizes[s]
+                v_blk = vo_cp[offset : offset + sz].reshape(nvir[s], nocc[s])
+                offset += sz
+                f_blk = cupy.zeros((nmo[s], nocc[s]), dtype=cupy.float64)
+                f_blk[vir_idx[s], :] = v_blk
+                full_blocks.append(f_blk.reshape(1, full_sizes[s]))
+            return cupy.concatenate(full_blocks, axis=1)
+
+        def _extract_blocks(full_out):
+            vo_list, oo_list = [], []
+            foff = 0
+            for s in range(len(coeffs)):
+                fsz = full_sizes[s]
+                f_blk = full_out[0, foff : foff + fsz].reshape(nmo[s], nocc[s])
+                foff += fsz
+                vo_list.append(f_blk[vir_idx[s], :])
+                oo_list.append(f_blk[occ_idx[s], :])
+            return vo_list, oo_list
+
+        def _matvec(x_np):
+            x_cp = cupy.asarray(x_np, dtype=cupy.float64)
+            full_out = vind(_embed_vo(x_cp))
+            vo_list, _ = _extract_blocks(full_out)
+            vx = cupy.concatenate([v.ravel() for v in vo_list])
+            return cupy.asnumpy(diag * x_cp + vx - level_shift * x_cp)
+
+        rhs_np = cupy.asnumpy(rhs_z)
+        norm = float(np.linalg.norm(rhs_np))
+        if norm == 0.0 or n_vo == 0:
+            z_cp = cupy.zeros_like(rhs_z)
+        else:
+            diag_np = cupy.asnumpy(cupy.maximum(cupy.abs(diag), 1e-3))
+            op = LinearOperator((n_vo, n_vo), matvec=_matvec, dtype=np.float64)
+            prec = LinearOperator((n_vo, n_vo), matvec=lambda x: x / diag_np, dtype=np.float64)
+            rtol = min(tolerance, 1e-10)
+            z_np, status = gmres(
+                op,
+                rhs_np / norm,
+                M=prec,
+                rtol=rtol,
+                atol=0.0,
+                restart=40,
+                maxiter=max(max_cycle, 200),
+            )
+            if status != 0:
+                raise DeePHFCapabilityError(
+                    f"GPU scalar Z-vector GMRES did not converge (status={status})"
+                )
+            z_cp = cupy.asarray(z_np * norm, dtype=cupy.float64)
+
+        # Single vind(z) call gives the OO induced potential Pi_OO(z)
+        _, pi_oo_list = _extract_blocks(vind(_embed_vo(z_cp)))
+
+        grad_resp = cupy.zeros((self.mol.natm, 3), dtype=cupy.float64)
+        offset = 0
+        for s in range(len(coeffs)):
+            sz = vo_sizes[s]
+            z_s = z_cp[offset : offset + sz].reshape(nvir[s], nocc[s])
+            offset += sz
+            c_occ = coeffs[s][:, occ_idx[s]]
+            e_occ = energies[s][occ_idx[s]]
+            h1_vo = h1s[s][:, :, vir_idx[s], :]
+            s1_vo = s1s[s][:, :, vir_idx[s], :]
+            s1_oo = s1s[s][:, :, occ_idx[s], :]
+
+            # 1) VO response: -Tr[z^T (h1_vo - s1_vo * eps_occ)]
+            grad_resp -= cupy.einsum("ai,bxai->bx", z_s, h1_vo - s1_vo * e_occ[None, None, None, :])
+            # 2) OO Pulay and induced-potential response from S1_oo (0.5 factor matches PySCF/GPU4PySCF vind convention).
+            oo_v = c_occ.T @ pots[s] @ c_occ
+            grad_resp -= weight * cupy.einsum("ij,bxij->bx", oo_v, s1_oo)
+            grad_resp += 0.5 * cupy.einsum("ij,bxij->bx", pi_oo_list[s], s1_oo)
+
+        self._operation_counts["gpu_zvector_solves"] = 1
+        return grad_resp
+
+    def _analytic_gradient(
+        self, atom_indices=None, response_options=None, *, backend="direct"
+    ) -> np.ndarray:
         self._evaluate_model()
         effective_options = {
             **self.response_options,
             **_validate_response_options(response_options),
         }
-        option_key = tuple(sorted(effective_options.items()))
+        option_key = (backend, tuple(sorted(effective_options.items())))
         if self._gradient is None or self._gradient_options != option_key:
             import cupy
 
             native_driver = self._native_gradient_driver()
             native = cupy.asarray(native_driver.kernel(), dtype=cupy.float64)
-            if bool(torch.count_nonzero(self._sensitivity).item()):
+            if self._is_spin_model:
+                explicit = cupy.asarray(self._spin_explicit, dtype=cupy.float64)
+                pot_cp = cupy.asarray(self._spin_potential, dtype=cupy.float64)
+                if backend == "zvector":
+                    response = self._zvector_response_gradient(pot_cp, effective_options)
+                else:
+                    spin_resp = self._density_response(
+                        effective_options, return_spin_components=True
+                    )
+                    if self.reference_family in RESTRICTED_FAMILIES:
+                        response = cupy.einsum("ij,bxij->bx", pot_cp, spin_resp[0])
+                    else:
+                        response = cupy.einsum(
+                            "ij,bxij->bx", pot_cp[0], spin_resp[0]
+                        ) + cupy.einsum("ij,bxij->bx", pot_cp[1], spin_resp[1])
+                total = native + explicit + response
+            elif bool(torch.count_nonzero(self._sensitivity).item()):
                 explicit, objective = self._workspace.correction_derivatives_tensor(
                     self._sensitivity
                 )
-                response_density = self._density_response(effective_options)
-                response = cupy.einsum(
-                    "ij,bxij->bx", cupy_from_torch(objective), response_density
-                )
+                obj_cp = cupy_from_torch(objective)
+                if backend == "zvector":
+                    pot_in = obj_cp if self.reference_family in RESTRICTED_FAMILIES else (obj_cp, obj_cp)
+                    response = self._zvector_response_gradient(pot_in, effective_options)
+                else:
+                    response_density = self._density_response(effective_options)
+                    response = cupy.einsum(
+                        "ij,bxij->bx", obj_cp, response_density
+                    )
                 total = native + cupy_from_torch(explicit) + response
             else:
                 total = native
@@ -490,6 +894,8 @@ class GPUDeePHF:
     def _native_gradient_driver(self):
         """Build the complete native reference gradient on the active backend."""
         driver = self.reference.nuc_grad_method()
+        if getattr(self.reference, "with_df", None) is not None:
+            driver.auxbasis_response = True
         if self.reference_family not in DFT_FAMILIES:
             return driver
         driver.grid_response = True
@@ -500,6 +906,14 @@ class GPUDeePHF:
             driver.grids.alignment = 128
         return driver
 
+    def state_diagnostics(self, *, tracker: StateTracker | None = None, lam_min: float | None = None) -> dict:
+        """Compute zero-overhead UNO/<S^2>/continuity diagnostics for this state."""
+        if tracker is not None:
+            return tracker.record(self.reference, lam_min=lam_min)
+        uno = compute_uno_diagnostics(self.mol, self.reference.make_rdm1(), int(self.mol.spin))
+        s2 = float(self.reference.spin_square()[0]) if int(self.mol.spin) != 0 else 0.0
+        return {"s2": round(s2, 5), "uno": uno, "lam_min": lam_min}
+
     def nuc_grad_method(
         self,
         *,
@@ -507,14 +921,14 @@ class GPUDeePHF:
         retain_details=False,
         **backend_options,
     ):
-        if backend != "direct":
+        if backend not in ("direct", "zvector"):
             raise DeePHFCapabilityError(
-                "GPU-native DeePHF currently provides the direct analytic-gradient backend"
+                "GPU-native DeePHF supports 'direct' and 'zvector' analytic-gradient backends"
             )
         if backend_options:
             merged = {**self.response_options, **backend_options}
             _validate_response_options(merged)
-        return GPUDeePHFGradients(self, options=backend_options)
+        return GPUDeePHFGradients(self, backend=backend, options=backend_options)
 
     def gradient(self, *, backend="direct", **backend_options) -> np.ndarray:
         return self.nuc_grad_method(
@@ -552,14 +966,13 @@ GPU_METHOD_CLASSES = {
 
 
 class GPUDeePHFGradients:
-    """Complete GPU-native DeePHF direct analytic gradient."""
+    """Complete GPU-native DeePHF analytic gradient (direct or scalar Z-vector)."""
 
-    backend = "direct"
-
-    def __init__(self, method, *, options=None):
+    def __init__(self, method, *, backend="direct", options=None):
         if not isinstance(method, GPUDeePHF):
             raise TypeError("GPUDeePHFGradients requires a GPUDeePHF method")
         self.base = method
+        self.backend = backend
         self.response_options = dict(options or {})
         self.mol = method.mol
         self.de = None
@@ -568,6 +981,7 @@ class GPUDeePHFGradients:
         self.de = self.base._analytic_gradient(
             atmlst,
             response_options=self.response_options,
+            backend=self.backend,
         )
         return self.de.copy()
 
@@ -593,6 +1007,7 @@ __all__ = [
     "GPUUHFDeePHF",
     "GPUUKSDeePHF",
     "GPU_METHOD_CLASSES",
+    "build_gpu_df_ks_reference",
     "gpu_reference_family",
     "is_gpu_reference",
 ]
