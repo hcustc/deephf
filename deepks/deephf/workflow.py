@@ -22,6 +22,7 @@ from deepks.model.spin import SpinCorrNet, SpinEnergyModel, SpinEnsemble
 from deepks.utils import get_sys_name, load_basis, load_sys_paths
 
 from .backends.hf import HFState, build_hf_state, build_spin_reference, projected_seed, validate_seed
+from .capabilities import DeePHFCapabilityError
 from .df_spin import DFSpinDeePHF
 from .force_data import _json_safe
 from .method import DeePHF
@@ -42,6 +43,11 @@ from .unrestricted_reference import (
 from .gpu_method import (
     DFT_FAMILIES,
     GPU_METHOD_CLASSES,
+    RESTRICTED_FAMILIES,
+    _finite_real_scalar,
+    _gpu_hamiltonian_settings,
+    _gpu_settings_fingerprint,
+    _validate_gpu_reference_contract,
     build_gpu_df_ks_reference,
     gpu_reference_family,
     is_gpu_reference,
@@ -104,21 +110,21 @@ def _normalize_gpu_dft_args(dft_args) -> dict:
     return controls
 
 
-def _configure_gpu_dft(reference, molecule, dft_args) -> dict:
+def _configure_gpu_dft(reference, molecule, dft_args, *, build_grids=True) -> dict:
     """Configure one reproducible GPU DFT functional and integration grid."""
     controls = _normalize_gpu_dft_args(dft_args)
     reference.xc = controls["xc"]
     reference.grids.level = controls["grid_level"]
     reference.grids.cutoff = 1.0e-15
-    if controls["grid_mode"] == "strict":
+    strict = controls["grid_mode"] == "strict"
+    if strict:
         reference.grids.alignment = 1
         reference.grids.atom_grid = {
             symbol: (20, 50) for symbol in set(molecule.elements)
         }
         reference.grids.prune = None
-        reference.grids.build(with_non0tab=True, sort_grids=False)
-    else:
-        reference.grids.build(with_non0tab=True)
+    if build_grids:
+        reference.grids.build(with_non0tab=True, sort_grids=not strict)
     reference.small_rho_cutoff = controls["small_rho_cutoff"]
     return controls
 
@@ -178,16 +184,20 @@ def _gpu_force_sources(mode, model, backend, scf_backend, density_fit, energy_on
 
 
 def _uses_gpu_df_ks(family, density_fit, scf_backend, scf_device):
+    cuda_device = scf_device in (None, DEFAULT_CUDA_DEVICE) or (
+        isinstance(scf_device, str) and scf_device.startswith("cuda:")
+    )
     return (
         density_fit and isinstance(family, str) and family.lower() in DFT_FAMILIES
-        and scf_backend in (None, "gpu4pyscf") and scf_device in (None, "cuda")
+        and scf_backend in (None, "gpu4pyscf") and cuda_device
     )
 
 
 def _build_gpu_df_ks(
     molecule, family, *, auxbasis, scf_args, dft_args, dm0, initial_reference, verbose,
+    device=DEFAULT_CUDA_DEVICE,
 ):
-    """Forward the supported public DFT and convergence controls to the native builder."""
+    """Forward public DF-KS controls and any explicit CUDA device selection."""
     controls = {}
     for args, supported in (
         (dft_args, {"xc", "disp", "atom_grid"}),
@@ -198,6 +208,8 @@ def _build_gpu_df_ks(
             if unknown:
                 raise ValueError("unsupported GPU DF-KS controls: " + ", ".join(unknown))
             controls.update(args)
+    if device not in (None, DEFAULT_CUDA_DEVICE):
+        controls["device"] = device
     return build_gpu_df_ks_reference(
         molecule, unrestricted=family.lower() == "uks",
         auxbasis="def2-svp-jkfit" if auxbasis is None else auxbasis,
@@ -252,6 +264,7 @@ def build_reference(
         return _build_gpu_df_ks(
             molecule, family, auxbasis=auxbasis, scf_args=scf_args,
             dft_args=dft_args, dm0=dm0, initial_reference=initial_reference, verbose=verbose,
+            device=scf_device,
         )
     if density_fit or scf_backend is not None:
         return build_spin_reference(
@@ -453,15 +466,31 @@ def _evaluate_reference(
     gpu_derivatives=None, native_gpu=None,
 ):
     """Evaluate one already converged native reference without rebuilding it."""
-    native_gpu_reference = is_gpu_reference(reference)
+    family = gpu_reference_family(reference)
+    native_gpu_reference = family is not None
     if energy_only and model is None and not native_gpu_reference:
         return _state_energies(reference.e_tot, 0.0)
+    if energy_only and isinstance(model, SpinEnergyModel):
+        _check_spin_projector(model, projector_basis)
+        if native_gpu_reference:
+            _validate_gpu_reference_contract(reference, family)
+            base = _finite_real_scalar(reference.e_tot, "GPU4PySCF reference energy")
+            selected_device = require_cuda_device(device)
+            density = as_numpy(reference.make_rdm1())
+            nao = reference.mol.nao
+            shape = (nao, nao) if family in RESTRICTED_FAMILIES else (2, nao, nao)
+            if density.shape != shape or density.dtype.kind not in "iuf" or not np.isfinite(density).all():
+                raise DeePHFCapabilityError(
+                    f"the GPU4PySCF AO density must be real, finite, and have shape {shape}"
+                )
+            model.to(selected_device).eval()
+            with torch.no_grad():
+                correction = model.correction_from_density(reference.mol, density)
+            return _state_energies(base, correction)
+        model.to("cpu" if device is None else device).eval()
+        return _state_energies(reference.e_tot, model.correction_energy(reference))
     if isinstance(model, SpinEnergyModel) and not native_gpu_reference:
         model.eval()
-        if energy_only:
-            _check_spin_projector(model, projector_basis)
-            model.to("cpu" if device is None else device)
-            return _state_energies(reference.e_tot, model.correction_energy(reference))
         method = make_deephf(
             reference, model, projector_basis=projector_basis, device=device,
             response_options=response_options, adjoint_options=adjoint_options,
@@ -516,9 +545,9 @@ def _reference_state_fingerprint(reference) -> str:
 
         digest = hashlib.sha256()
         update_digest(digest, family)
-        update_digest(digest, getattr(reference, "xc", None))
+        update_digest(digest, _gpu_settings_fingerprint(_gpu_hamiltonian_settings(reference)))
         update_digest(digest, getattr(reference, "_deepks_dft_args", None))
-        update_digest(digest, float(reference.e_tot))
+        update_digest(digest, _finite_real_scalar(reference.e_tot, "GPU4PySCF reference energy"))
         update_digest(digest, reference.mol.atom_coords(unit="Bohr"))
         update_digest(digest, as_numpy(reference.mo_energy))
         update_digest(digest, as_numpy(reference.mo_coeff))

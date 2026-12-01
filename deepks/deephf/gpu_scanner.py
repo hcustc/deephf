@@ -16,7 +16,14 @@ from .contracts import (
     occupied_subspace_overlaps,
     validate_root_overlap_tolerance,
 )
-from .gpu_method import DFT_FAMILIES, GPUDeePHF, build_gpu_df_ks_reference, gpu_reference_family
+from .gpu_method import (
+    DFT_FAMILIES,
+    GPUDeePHF,
+    _gpu_hamiltonian_settings,
+    _gpu_settings_fingerprint,
+    build_gpu_df_ks_reference,
+    gpu_reference_family,
+)
 from .pyscf_rhf_reference import _molecule_static_fingerprint
 
 
@@ -93,8 +100,10 @@ class GPUDeePHFGradientScanner:
             raise DeePHFCapabilityError(
                 "the GPU scanner requires a reference with reproducible DF or KS settings"
             )
+        method._validate_reference()
+        self._hamiltonian_signature = self._initial_hamiltonian_signature(method.reference)
         self.model = method.model
-        self.projector_basis = deepcopy(method._descriptor.projector_basis)
+        self.projector_basis = deepcopy(method._projector_basis)
         self.device = method.device
         self.response_options = deepcopy(method.response_options)
         self.adjoint_options = deepcopy(method.adjoint_options)
@@ -119,6 +128,47 @@ class GPUDeePHFGradientScanner:
         self._anchor_state_fingerprint = self._state_fingerprint(method.reference)
         self.records = []
         self._clear_public_result()
+
+    def _initial_hamiltonian_signature(self, reference) -> str:
+        live = _gpu_hamiltonian_settings(reference)
+        expected = live
+        if self._df_ks_spec is not None:
+            spec = self._df_ks_spec
+            if spec["family"] != self.family:
+                raise DeePHFCapabilityError("the GPU reference family differs from its DF-KS settings")
+            expected = {
+                **live,
+                "xc": spec["xc"],
+                "disp": spec["disp"],
+                "with_df": True,
+                "auxbasis": spec["auxbasis"],
+                "cphf_grids": None,
+                "grids": {
+                    **(live["grids"] or {}),
+                    "atom_grid": spec["atom_grid"],
+                    "prune": spec["prune"],
+                },
+            }
+        elif self.family in DFT_FAMILIES:
+            from .workflow import _configure_gpu_dft
+
+            # Recreate the native defaults and the saved overrides without building grids.
+            template = type(reference)(reference.mol)
+            _configure_gpu_dft(template, reference.mol, self.dft_args, build_grids=False)
+            expected = _gpu_hamiltonian_settings(template)
+        signature = _gpu_settings_fingerprint(live)
+        if signature != _gpu_settings_fingerprint(expected):
+            raise DeePHFCapabilityError(
+                "the live GPU reference Hamiltonian differs from its saved KS settings"
+            )
+        return signature
+
+    def _check_reference_hamiltonian(self, reference, label) -> None:
+        if gpu_reference_family(reference) != self.family:
+            raise GPUDeePHFScannerError(f"{label} changed GPU4PySCF family")
+        signature = _gpu_settings_fingerprint(_gpu_hamiltonian_settings(reference))
+        if signature != self._hamiltonian_signature:
+            raise GPUDeePHFScannerError(f"{label} changed the GPU reference Hamiltonian")
 
     @staticmethod
     def _state_fingerprint(reference) -> str:
@@ -157,18 +207,21 @@ class GPUDeePHFGradientScanner:
 
     def _candidate_reference(self, molecule):
         if self._is_initial_geometry(molecule):
-            return self._initial_method.reference, "existing_reference"
-        reference = self._build_reference(
-            molecule, dm0=self._anchor_density, previous_reference=self._anchor_reference
-        )
-        return reference, "previous_density"
+            reference, source = self._initial_method.reference, "existing_reference"
+        else:
+            reference = self._build_reference(
+                molecule, dm0=self._anchor_density, previous_reference=self._anchor_reference
+            )
+            source = "previous_density"
+        self._check_reference_hamiltonian(reference, "the candidate reference")
+        return reference, source
 
     def _build_reference(self, molecule, *, dm0, previous_reference):
         """Rebuild the accepted Hamiltonian for a next or displaced geometry."""
         if self._df_ks_spec is not None:
             options = deepcopy(self._df_ks_spec)
             options.pop("family")
-            return build_gpu_df_ks_reference(molecule, dm0=dm0, **options)
+            return build_gpu_df_ks_reference(molecule, dm0=dm0, device=self.device, **options)
 
         from .workflow import build_reference
 
@@ -249,10 +302,6 @@ class GPUDeePHFGradientScanner:
         self._clear_public_result()
         molecule = self._molecule(mol_or_coordinates)
         reference, initial_guess_source = self._candidate_reference(molecule)
-        if gpu_reference_family(reference) != self.family:
-            raise GPUDeePHFScannerError(
-                "the candidate reference changed GPU4PySCF family"
-            )
         (
             occupations,
             candidate_occupied,
@@ -373,10 +422,7 @@ class GPUDeePHFFiniteDifferenceScanner(GPUDeePHFGradientScanner):
         reference = self._build_reference(
             molecule, dm0=central_density, previous_reference=central_reference
         )
-        if gpu_reference_family(reference) != self.family:
-            raise GPUDeePHFScannerError(
-                "a finite-difference reference changed GPU4PySCF family"
-            )
+        self._check_reference_hamiltonian(reference, "a finite-difference reference")
         occupations = np.array(as_numpy(reference.mo_occ), copy=True)
         if not np.array_equal(occupations, central_occupations):
             raise RootContinuityError(
@@ -468,10 +514,6 @@ class GPUDeePHFFiniteDifferenceScanner(GPUDeePHFGradientScanner):
         self._clear_public_result()
         molecule = self._molecule(mol_or_coordinates)
         reference, initial_guess_source = self._candidate_reference(molecule)
-        if gpu_reference_family(reference) != self.family:
-            raise GPUDeePHFScannerError(
-                "the candidate reference changed GPU4PySCF family"
-            )
         (
             occupations,
             candidate_occupied,

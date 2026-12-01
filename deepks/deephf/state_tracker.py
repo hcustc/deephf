@@ -23,12 +23,18 @@ from .contracts import (
     RootContinuityError,
     occupied_coefficients,
     occupied_subspace_overlaps,
+    real_control,
 )
 
 
-def compute_uno_diagnostics(mol: gto.Mole, density, spin: int) -> dict:
+def compute_uno_diagnostics(
+    mol: gto.Mole, density, spin: int, *, max_pair_dev_warn: float = 0.15
+) -> dict:
     """Compute UNO occupations from AO density matrix (P_a + P_b) in S^{1/2} basis."""
-    dm = np.asarray(as_numpy(density), dtype=np.float64)
+    dm = as_numpy(density)
+    if dm.dtype.kind not in "biuf" or not np.isfinite(dm).all():
+        raise ValueError("the AO density must be real and finite")
+    dm = np.asarray(dm, dtype=np.float64)
     ovlp = np.asarray(mol.intor("int1e_ovlp"), dtype=np.float64)
     eigvals, eigvecs = np.linalg.eigh(ovlp)
     eigvals = np.clip(eigvals, 1e-12, None)
@@ -57,7 +63,7 @@ def compute_uno_diagnostics(mol: gto.Mole, density, spin: int) -> dict:
         "n_LUNO": round(n_luno, 5),
         "N_FOD_excess": round(n_fod_excess, 5),
         "max_pair_dev": round(max_pair_dev, 5),
-        "single_ref_healthy": bool(max_pair_dev < 0.15),
+        "single_ref_healthy": max_pair_dev < max_pair_dev_warn,
     }
 
 
@@ -68,12 +74,13 @@ def compute_spin_square(reference) -> float:
     return 0.0
 
 
-def compute_state_diagnostics(reference, *, lam_min=None) -> dict:
+def compute_state_diagnostics(reference, *, lam_min=None, max_pair_dev_warn=0.15) -> dict:
     """Compute one state's diagnostics with unrounded spin for continuity checks."""
     return {
         "s2": compute_spin_square(reference),
         "uno": compute_uno_diagnostics(
-            reference.mol, reference.make_rdm1(), int(reference.mol.spin)
+            reference.mol, reference.make_rdm1(), int(reference.mol.spin),
+            max_pair_dev_warn=max_pair_dev_warn,
         ),
         "lam_min": lam_min,
     }
@@ -105,8 +112,21 @@ class StateTracker:
     _prev_occupied: Optional[tuple[np.ndarray, ...]] = field(default=None, init=False, repr=False)
     _prev_s2: Optional[float] = field(default=None, init=False, repr=False)
 
+    def __post_init__(self) -> None:
+        for name, upper in (
+            ("min_sigma_warn", 1.0), ("delta_s2_warn", np.inf), ("max_pair_dev_warn", 2.0)
+        ):
+            value = real_control(getattr(self, name), name, prefix="StateTracker")
+            if not 0 <= value <= upper:
+                bounds = "nonnegative" if upper == np.inf else f"in [0, {upper}]"
+                raise ValueError(f"StateTracker {name} must be {bounds}")
+
     def record(self, reference, *, lam_min: Optional[float] = None, require_continuity: bool = False) -> dict:
         """Record a reference, optionally rejecting overlap or spin jumps before advancing history."""
+        if not getattr(reference, "converged", True):
+            raise ValueError("StateTracker requires a converged reference")
+        if lam_min is not None:
+            lam_min = real_control(lam_min, "lam_min", prefix="StateTracker")
         mol = reference.mol
         current_occupied = occupied_coefficients(reference.mo_coeff, reference.mo_occ)
         warnings = []
@@ -123,20 +143,26 @@ class StateTracker:
                 overlaps = occupied_subspace_overlaps(
                     self._prev_mol, self._prev_occupied, mol, current_occupied
                 )
-                min_sigma_raw = float(min(overlaps))
+                min_sigma_raw = float(np.min(overlaps))
+                if not np.isfinite(min_sigma_raw):
+                    raise ValueError("StateTracker min_sigma_occ must be finite")
                 if min_sigma_raw < self.min_sigma_warn:
                     warnings.append(f"root_switch(min_sigma_occ={min_sigma_raw})")
 
-        diagnostics = compute_state_diagnostics(reference, lam_min=lam_min)
+        diagnostics = compute_state_diagnostics(
+            reference, lam_min=lam_min, max_pair_dev_warn=self.max_pair_dev_warn
+        )
         s2 = diagnostics["s2"]
+        if not np.isfinite(s2):
+            raise ValueError("StateTracker s2 must be finite")
         uno = diagnostics["uno"]
         if self._prev_s2 is not None and abs(s2 - self._prev_s2) > self.delta_s2_warn:
             warnings.append(f"s2_jump({self._prev_s2:.3f}->{s2:.3f})")
         if require_continuity and warnings:
             raise RootContinuityError(", ".join(warnings))
-        if not uno["single_ref_healthy"] or uno["max_pair_dev"] > self.max_pair_dev_warn:
+        if not uno["single_ref_healthy"]:
             warnings.insert(0, f"multiref_uno(max_pair_dev={uno['max_pair_dev']})")
-        if lam_min is not None and np.isfinite(lam_min) and lam_min < 1e-3:
+        if lam_min is not None and lam_min < 1e-3:
             warnings.append(f"near_singular_hessian(lam_min={lam_min:.3g})")
 
         entry = {
@@ -144,11 +170,7 @@ class StateTracker:
             "step": len(self.history),
             "s2": round(s2, 5),
             "min_sigma_occ": None if min_sigma_raw is None else round(min_sigma_raw, 5),
-            "lam_min": (
-                round(float(lam_min), 6)
-                if lam_min is not None and np.isfinite(lam_min)
-                else None
-            ),
+            "lam_min": None if lam_min is None else round(lam_min, 6),
             "warnings": warnings,
             "healthy": len(warnings) == 0,
         }

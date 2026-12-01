@@ -5,10 +5,6 @@ from __future__ import annotations
 from contextlib import contextmanager
 from copy import copy, deepcopy
 import hashlib
-import os
-import sys
-from numbers import Real
-from time import perf_counter
 
 import numpy as np
 import torch
@@ -31,6 +27,7 @@ from deepks.model.model import (
     model_execution_state_fingerprint,
 )
 from deepks.model.spin import SpinCorrNet, SpinEnergyModel, SpinEnsemble
+from deepks.utils import load_basis
 
 from .capabilities import (
     DeePHFCapabilityError,
@@ -41,6 +38,19 @@ from .capabilities import (
 )
 from .contracts import update_digest
 from .driver import validate_atom_indices
+from .gpu_df_ks import (
+    _accept_stationary_gpu_ks as _accept_stationary_gpu_ks,
+    _gpu_hamiltonian_settings as _gpu_hamiltonian_settings,
+    _gpu_preconditioned_gmres as _gpu_preconditioned_gmres,
+    _gpu_settings_fingerprint as _gpu_settings_fingerprint,
+    _qualified_name,
+    _recover_gpu_df_ks as _recover_gpu_df_ks,
+    _solver_controls,
+    _validate_response_occupations,
+    build_gpu_df_ks_reference,
+    solve_gpu_zvector_response,
+)
+from .pyscf_rhf_reference import _molecule_static_fingerprint
 from .state_tracker import StateTracker, compute_state_diagnostics
 
 
@@ -64,10 +74,9 @@ SUPPORTED_RESPONSE_OPTIONS = frozenset(
         "coordinate_block_size",
     )
 )
-
-
-def _qualified_name(cls) -> str:
-    return f"{cls.__module__}.{cls.__qualname__}"
+_ZVECTOR_RESPONSE_OPTIONS = frozenset(
+    ("cphf_tolerance", "residual_tolerance", "max_cycle", "level_shift")
+)
 
 
 def gpu_reference_family(reference) -> str | None:
@@ -92,9 +101,11 @@ def gpu_reference_family(reference) -> str | None:
 
 
 def _validate_gpu_reference_contract(reference, family) -> None:
-    """Enforce the integer occupations used by the native response equations."""
+    """Require converged orbitals with the native integer occupation layout."""
     if getattr(reference, "only_dfj", False):
         raise DeePHFCapabilityError("GPU DeePHF requires fitting both Coulomb and exchange")
+    if not bool(getattr(reference, "converged", False)):
+        raise DeePHFCapabilityError("the GPU4PySCF reference must be converged")
     mo_occ = getattr(reference, "mo_occ", None)
     if mo_occ is None:
         return
@@ -121,319 +132,6 @@ def _validate_gpu_reference_contract(reference, family) -> None:
     )
 
 
-@contextmanager
-def _ks_stage(name, solver):
-    """Time one recovery stage and reuse its measured gradient when tracing."""
-    metrics = {}
-    if os.environ.get("DEEPHF_SCF_DEBUG") != "1":
-        yield metrics
-        return
-
-    start = perf_counter()
-    try:
-        yield metrics
-    except Exception as exc:
-        print(f"[SCF] {name} converged=False e_tot=n/a residual=n/a "
-              f"dt={perf_counter() - start:.2f}s error={type(exc).__name__}",
-              file=sys.stderr, flush=True)
-        raise
-    else:
-        elapsed = perf_counter() - start
-        solver = metrics.get("solver", solver)
-        converged = metrics.get("converged", solver.converged)
-        residual = metrics.get("residual")
-        if residual is None:
-            # Seed solvers (including finite-temperature SCF) have their own
-            # orbital gradient. Evaluate it only when a trace was requested.
-            try:
-                grad = solver.get_grad(solver.mo_coeff, solver.mo_occ,
-                                       solver.get_fock(dm=solver.make_rdm1()))
-                residual = float(np.linalg.norm(as_numpy(grad)))
-            except Exception:
-                residual = None  # A backend may not expose this diagnostic.
-        norm = "n/a" if residual is None else f"{residual:.3e}"
-        rejection = metrics.get("rejection", "")
-        print(f"[SCF] {name} converged={converged} e_tot={solver.e_tot} "
-              f"residual={norm} dt={elapsed:.2f}s{rejection}", file=sys.stderr, flush=True)
-
-
-def _accept_stationary_gpu_ks(mf, coeff, occ, solver_energy, *, metrics=None):
-    """Install a converged candidate only if it solves the physical GPU problem."""
-    import cupy as cp
-
-    dm = mf.make_rdm1(coeff, occ)
-    hcore = mf.get_hcore()
-    veff = mf.get_veff(mf.mol, dm)
-    fock = mf.get_fock(h1e=hcore, vhf=veff, dm=dm)
-    energy = float(mf.energy_tot(dm=dm, h1e=hcore, vhf=veff))
-    residual = float(cp.linalg.norm(mf.get_grad(coeff, occ, fock)))
-    if metrics is not None:
-        metrics["residual"] = residual
-    grad_tol = mf.conv_tol**0.5 if mf.conv_tol_grad is None else mf.conv_tol_grad
-    de = abs(energy - float(solver_energy))
-    if not (de <= mf.conv_tol and residual <= grad_tol):
-        if os.environ.get("DEEPHF_SCF_DEBUG") == "1":
-            if metrics is not None:
-                metrics["rejection"] = f" rejected de={de:.3e} grad_tol={grad_tol:.3e}"
-            else:
-                print(f"[SCF] root rejected de={de:.3e} residual={residual:.3e} "
-                      f"grad_tol={grad_tol:.3e}", file=sys.stderr, flush=True)
-        return False
-
-    # The Z-vector denominators need the unshifted orbital energies. Rotating
-    # within the occupied and virtual spaces leaves the checked density intact.
-    mf.mo_energy, mf.mo_coeff = mf.canonicalize(coeff, occ, fock=fock)
-    mf.mo_occ, mf.e_tot, mf.converged = occ, energy, True
-    return True
-
-
-def _cpu_ks_seeds(cpu, dm, errors):
-    """Generate unshifted energy-DIIS and finite-temperature seeds for GPU refinement."""
-    from pyscf.scf import addons, diis
-
-    solver = cpu.copy()
-    solver.max_cycle = 50
-    solver.level_shift = solver.damp = 0.0
-    solver.diis = True  # Give each kernel a fresh DIIS history.
-    solver.diis_start_cycle = 5
-    for mixer in (diis.ADIIS, diis.EDIIS):
-        solver.DIIS = mixer
-        try:
-            with _ks_stage(f"CPU {mixer.__name__}", solver):
-                solver.kernel(dm0=dm)
-                dm = solver.make_rdm1()
-        except Exception as exc:
-            errors.append(f"CPU {mixer.__name__}: {exc}")
-            continue
-        yield mixer.__name__, dm, (solver.mo_coeff, solver.mo_occ)
-
-    # Keep fractional occupations off both the target and the CPU Newton solver.
-    # Separate Fermi levels preserve the alpha/beta populations of a doublet.
-    try:
-        thermal = addons.smearing_(cpu.copy(), sigma=0.01, method="fermi",
-                                   fix_spin=bool(cpu.mol.spin))
-        thermal.diis, thermal.DIIS = True, diis.CDIIS
-        thermal.max_cycle = solver.max_cycle
-        for sigma in (0.01, 0.002):
-            thermal.sigma = sigma
-            label = f"Fermi smearing (sigma={sigma})"
-            with _ks_stage(f"CPU {label}", thermal):
-                thermal.kernel(dm0=dm)
-                dm = thermal.make_rdm1()
-            yield label, dm, None
-    except Exception as exc:
-        errors.append(f"CPU Fermi smearing: {exc}")
-
-
-def _recover_gpu_df_ks(mf, soscf_fallback):
-    """Recover on the original integer-occupation GPU reference at full tolerance."""
-    import cupy as cp
-
-    original_start, original_cycles = mf.diis_start_cycle, mf.max_cycle
-    errors = []
-    best_orbitals = (mf.mo_coeff, mf.mo_occ)
-    best_residual = float("inf")
-    last_gpu_soscf_residual = float("inf")
-
-    def remember_seed(coeff, occ, residual=None):
-        # Rank integer determinants from either backend on the same unshifted
-        # GPU Fock. An unconverged iterate can still be a good Newton seed.
-        nonlocal best_orbitals, best_residual
-        if residual is None:
-            dm = mf.make_rdm1(coeff, occ)
-            residual = float(cp.linalg.norm(mf.get_grad(coeff, occ, mf.get_fock(dm=dm))))
-        if residual < best_residual:
-            best_orbitals, best_residual = (coeff, occ), residual
-        return residual
-
-    def verified_gpu_iterate(metrics):
-        metrics["converged"] = mf.converged
-        if mf.converged and _accept_stationary_gpu_ks(mf, mf.mo_coeff, mf.mo_occ, mf.e_tot,
-                                                      metrics=metrics):
-            return True
-        mf.converged = False
-        if soscf_fallback:
-            metrics["residual"] = remember_seed(mf.mo_coeff, mf.mo_occ, metrics.get("residual"))
-        return False
-
-    def refine_on_gpu(dm, label):
-        mf.max_cycle = 100
-        with _ks_stage(f"GPU refinement from {label}", mf) as metrics:
-            mf.kernel(dm0=dm)
-            return verified_gpu_iterate(metrics)
-
-    def try_soscf(ref, backend, label):
-        try:
-            with _ks_stage(label, ref) as metrics:
-                nr = ref.newton()
-                metrics["solver"] = nr
-                coeff, occ = best_orbitals
-                if backend == "GPU":
-                    nr.max_cycle = 60
-                else:
-                    nr.max_cycle, nr.ah_max_cycle = 15, 12
-                    coeff, occ = cp.asnumpy(coeff), cp.asnumpy(occ)
-                nr.conv_tol, nr.conv_tol_grad = mf.conv_tol, mf.conv_tol_grad
-                nr.kernel(coeff, occ)
-                if not nr.converged:
-                    errors.append(f"{backend} SOSCF did not converge")
-                    # A cycle-limited Newton run can still improve the next seed.
-                    if nr.mo_coeff is not None and nr.mo_occ is not None:
-                        metrics["residual"] = remember_seed(cp.asarray(nr.mo_coeff),
-                                                            cp.asarray(nr.mo_occ))
-                    return False
-                coeff, occ = cp.asarray(nr.mo_coeff), cp.asarray(nr.mo_occ)
-                if _accept_stationary_gpu_ks(mf, coeff, occ, nr.e_tot, metrics=metrics):
-                    return True
-                remember_seed(coeff, occ, metrics["residual"])
-            # Refine on the target grid before discarding a converged Newton root.
-            if refine_on_gpu(mf.make_rdm1(coeff, occ), label):
-                return True
-            errors.append(f"{backend} SOSCF root failed unshifted GPU verification")
-        except Exception as exc:
-            errors.append(f"{backend} SOSCF: {type(exc).__name__}: {exc}")
-        return False
-
-    def polish_on_gpu(label):
-        nonlocal last_gpu_soscf_residual
-        if best_residual < last_gpu_soscf_residual:
-            last_gpu_soscf_residual = best_residual
-            return try_soscf(mf, "GPU", label)
-        return False
-
-    try:
-        for label, initial_density in (("current", mf.make_rdm1), ("fresh", mf.get_init_guess)):
-            try:
-                dm = initial_density()
-                last_converged_dm = None
-                for shift, damp in ((0.5, 0.5), (0.2, 0.25), (0.05, 0.1), (0., 0.)):
-                    with _ks_stage(f"GPU {label} shift={shift} damp={damp}", mf) as metrics:
-                        mf.max_cycle = 60 if shift else 100
-                        mf.diis_start_cycle = 5 if shift else original_start
-                        mf.level_shift, mf.damp = shift, damp
-                        try:
-                            mf.kernel(dm0=dm)
-                        finally:
-                            mf.level_shift = mf.damp = 0.
-                            mf.diis_start_cycle = original_start
-                        was_converged = mf.converged
-                        if was_converged:
-                            last_converged_dm = mf.make_rdm1()
-                        if verified_gpu_iterate(metrics):
-                            return
-                    if (soscf_fallback and was_converged and best_residual <= 1e-5
-                            and polish_on_gpu(f"GPU SOSCF ({label} shift={shift})")):
-                        return
-                    dm = mf.make_rdm1() if last_converged_dm is None else last_converged_dm
-            except Exception as exc:
-                errors.append(f"GPU {label} guess: {exc}")
-            if soscf_fallback and polish_on_gpu(f"GPU SOSCF ({label})"):
-                return
-
-        if soscf_fallback:
-            cpu = None
-            try:
-                cpu = mf.to_cpu()
-                dm = cp.asnumpy(mf.make_rdm1(*best_orbitals))
-                for label, seed_dm, orbitals in _cpu_ks_seeds(cpu, dm, errors):
-                    try:
-                        if orbitals is not None:
-                            remember_seed(*map(cp.asarray, orbitals))
-                        if refine_on_gpu(cp.asarray(seed_dm), f"CPU {label}"):
-                            return
-                        if polish_on_gpu(f"GPU SOSCF (CPU {label})"):
-                            return
-                        errors.append(f"CPU {label} seed did not yield a stationary GPU root")
-                    except Exception as exc:
-                        errors.append(f"GPU refinement from CPU {label}: {exc}")
-            except Exception as exc:
-                errors.append(f"CPU seed generation: {exc}")
-
-            if cpu is not None and try_soscf(cpu, "CPU", "CPU SOSCF"):
-                return
-        message = f"GPU DF-KS({mf.xc}) SCF failed to converge"
-        if errors:
-            message += ": " + "; ".join(errors)
-        raise DeePHFCapabilityError(message)
-    except BaseException:
-        mf.converged = False
-        raise
-    finally:
-        mf.level_shift = mf.damp = 0.
-        mf.diis_start_cycle, mf.max_cycle = original_start, original_cycles
-
-
-def build_gpu_df_ks_reference(
-    mol,
-    *,
-    xc: str = "wb97x",
-    disp: str | None = "d3bj",
-    auxbasis: str | dict = "def2-svp-jkfit",
-    atom_grid: tuple[int, int] | dict = (75, 302),
-    prune=None,
-    conv_tol: float = 1e-10,
-    conv_tol_grad: float | None = 1e-6,
-    max_cycle: int = 150,
-    dm0=None,
-    soscf_fallback: bool = True,
-    unrestricted: bool | None = None,
-    initial_reference=None,
-    verbose: int | None = None,
-):
-    """Build and converge a GPU4PySCF DF-RKS/UKS reference with robust SCF fallbacks."""
-    spin = int(mol.spin)
-    use_uks = spin != 0 if unrestricted is None else bool(unrestricted)
-    if not use_uks and spin != 0:
-        raise ValueError("restricted DF-KS requires molecular spin zero")
-    if dm0 is not None and initial_reference is not None:
-        raise ValueError("supply only one of dm0 and initial_reference")
-
-    import cupy as cp
-    from gpu4pyscf.dft import rks as gpu_rks, uks as gpu_uks
-
-    family = "uks" if use_uks else "rks"
-    cls = gpu_uks.UKS if use_uks else gpu_rks.RKS
-    mf = cls(mol, xc=xc).density_fit(auxbasis=deepcopy(auxbasis))
-    mf.grids.atom_grid = deepcopy(atom_grid)
-    mf.grids.prune = prune
-    mf.cphf_grids = None
-    mf.disp = disp
-    if use_uks and spin == 0:
-        mf.init_guess_breaksym = 1
-    if verbose is not None:
-        mf.verbose = verbose
-    mf.conv_tol = conv_tol
-    mf.conv_tol_grad = conv_tol_grad
-    mf.max_cycle = max_cycle
-    if initial_reference is not None:
-        from .backends.hf import projected_seed, validate_seed
-
-        validate_seed(initial_reference, mf, family)
-        dm0 = projected_seed(initial_reference, mol)
-    if dm0 is not None:
-        dm0 = cp.asarray(dm0)
-
-    mf.kernel(dm0=dm0)
-    if not mf.converged:
-        _recover_gpu_df_ks(mf, soscf_fallback)
-    cp.cuda.Stream.null.synchronize()
-    mf._deepks_df_ks_spec = deepcopy({
-        "family": family,
-        "unrestricted": use_uks,
-        "xc": xc,
-        "disp": disp,
-        "auxbasis": auxbasis,
-        "atom_grid": atom_grid,
-        "prune": prune,
-        "conv_tol": conv_tol,
-        "conv_tol_grad": conv_tol_grad,
-        "max_cycle": max_cycle,
-        "soscf_fallback": soscf_fallback,
-        "verbose": mf.verbose,
-    })
-    return mf
-
-
 def is_gpu_reference(reference) -> bool:
     """Return whether a reference belongs to the supported GPU-native tier."""
     return gpu_reference_family(reference) is not None
@@ -456,96 +154,13 @@ def _validate_response_options(options) -> dict:
 
 
 def _finite_real_scalar(value, name: str) -> float:
-    if isinstance(value, bool) or not isinstance(value, Real):
-        try:
-            value = float(value)
-        except (TypeError, ValueError) as error:
-            raise DeePHFCapabilityError(f"{name} must be a real scalar") from error
+    value = as_numpy(value)
+    if value.shape != () or value.dtype.kind not in "iuf":
+        raise DeePHFCapabilityError(f"{name} must be a real scalar")
     result = float(value)
     if not np.isfinite(result):
         raise DeePHFCapabilityError(f"{name} must be finite")
     return result
-
-
-def _gpu_preconditioned_gmres(matvec, rhs, apply_precond, xp, *, rtol, max_iter, restart=None):
-    """Solve a real system from zero with left-preconditioned GMRES.
-
-    Return the solution, convergence flag, number of operator applications, and
-    relative preconditioned residual (estimated by Givens rotations within a
-    cycle). Explicit residual evaluations at restarts also count toward max_iter.
-    """
-    rhs = xp.asarray(rhs, dtype=xp.float64)
-    solution = xp.zeros_like(rhs)
-    residual = apply_precond(rhs)
-    beta = rhs_norm = float(xp.linalg.norm(residual))
-    if beta == 0.0:
-        return solution, True, 0, 0.0
-    if not np.isfinite(beta):
-        return solution, False, 0, np.inf
-
-    if restart is None:
-        restart = min(max(max_iter, 200), rhs.size)
-    if restart <= 0 or max_iter <= 0:
-        raise ValueError("GMRES restart and max_iter must be positive")
-    width = min(restart, max_iter, rhs.size)
-    basis = xp.empty((width, rhs.size), dtype=rhs.dtype)
-    hessenberg = np.zeros((width + 1, width))
-    cosines, sines = np.empty(width), np.empty(width)
-    rotated_rhs = np.empty(width + 1)
-
-    matvecs = 0
-    rel_res = 1.0
-    while matvecs < max_iter and rel_res > rtol:
-        steps = min(width, max_iter - matvecs)
-        basis[0] = residual / beta
-        rotated_rhs[0] = beta
-        for j in range(steps):
-            w = apply_precond(matvec(basis[j]))
-            matvecs += 1
-            # Two MGS passes (DGKS reorthogonalization). Accumulate both
-            # projections on device before transferring the small column.
-            projections = xp.zeros(j + 2, dtype=rhs.dtype)
-            for _ in range(2):
-                for i in range(j + 1):
-                    dot = xp.dot(basis[i], w)
-                    projections[i] += dot
-                    w = w - dot * basis[i]
-            projections[-1] = xp.linalg.norm(w)
-            column = hessenberg[:j + 2, j]
-            column[:] = projections.get() if hasattr(projections, "get") else projections
-            if not np.isfinite(column).all():
-                return solution, False, matvecs, np.inf
-            h_next = column[-1]
-
-            for i in range(j):
-                a, b = column[i:i + 2]
-                c, s = cosines[i], sines[i]
-                column[i:i + 2] = (c * a + s * b, -s * a + c * b)
-            radius = np.hypot(column[j], h_next)
-            if radius == 0.0:
-                # The operator supplied no new direction for this residual.
-                return solution, False, matvecs, beta / rhs_norm
-            c, s = column[j] / radius, h_next / radius
-            cosines[j], sines[j] = c, s
-            column[j:j + 2] = (radius, 0.0)
-            rotated_rhs[j:j + 2] = (c * rotated_rhs[j], -s * rotated_rhs[j])
-            rel_res = abs(rotated_rhs[j + 1]) / rhs_norm
-            if rel_res <= rtol or h_next == 0.0:
-                break
-            if j + 1 < steps:
-                basis[j + 1] = w / h_next
-
-        used = j + 1
-        weights = np.linalg.solve(hessenberg[:used, :used], rotated_rhs[:used])
-        solution += xp.asarray(weights) @ basis[:used]
-        if rel_res <= rtol or matvecs == max_iter:
-            break
-        residual = apply_precond(rhs - matvec(solution))
-        matvecs += 1
-        beta = float(xp.linalg.norm(residual))
-        rel_res = beta / rhs_norm
-
-    return solution, bool(rel_res <= rtol), matvecs, float(rel_res)
 
 
 class GPUDeePHF:
@@ -562,21 +177,13 @@ class GPUDeePHF:
         response_options=None,
         adjoint_options=None,
     ):
-        family = gpu_reference_family(reference)
-        if family != self.reference_family:
-            raise DeePHFCapabilityError(
-                f"{type(self).__name__} requires an exact GPU4PySCF "
-                f"{self.reference_family.upper()} reference"
-            )
-        if not bool(getattr(reference, "converged", False)):
-            raise DeePHFCapabilityError("the GPU4PySCF reference must be converged")
-        _validate_gpu_reference_contract(reference, family)
+        self.reference = reference
+        self._validate_reference()
         self.device = require_cuda_device(device)
         if isinstance(model, str):
             model = CorrNet.load(model, strict=True).double()
         if isinstance(model, torch.nn.Module):
             model = model.to(self.device).eval()
-        self.reference = reference
         self.model = model
         self._is_spin_model = isinstance(self.model, SpinEnergyModel)
         if projector_basis is None:
@@ -585,27 +192,47 @@ class GPUDeePHF:
                 if self._is_spin_model
                 else getattr(model, "_pbas", None)
             )
-        desc_device = "cpu" if self._is_spin_model else self.device
-        self._descriptor = AtomicDensityDescriptor(
-            reference.mol,
-            projector_basis,
-            device=desc_device,
-        )
-        if not self._is_spin_model:
-            validate_model(
-                self.model,
-                self._descriptor.projector_basis,
-                self._descriptor.n_features,
-            )
-        elif self.model.relative_cutoff_angstrom is not None:
+        self._projector_basis = deepcopy(load_basis(projector_basis))
+        if self._is_spin_model and self.model.relative_cutoff_angstrom is not None:
             raise DeePHFCapabilityError(
                 "relative-spin checkpoints support energy-only inference"
             )
+        self._descriptor = None
+        self._descriptor_token = None
         self.response_options = _validate_response_options(response_options)
         self.adjoint_options = {} if adjoint_options is None else dict(adjoint_options)
         self.converged = True
         self._operation_counts = {}
-        self._clear_cached_results()
+        self._refresh_descriptor()
+
+    def _validate_reference(self) -> None:
+        family = gpu_reference_family(self.reference)
+        if family != self.reference_family and not getattr(self.reference, "only_dfj", False):
+            raise DeePHFCapabilityError(
+                f"{type(self).__name__} requires an exact GPU4PySCF "
+                f"{self.reference_family.upper()} reference"
+            )
+        _validate_gpu_reference_contract(self.reference, family)
+
+    def _descriptor_state_token(self) -> tuple[str, str | torch.device]:
+        device = "cpu" if self._is_spin_model else self.device
+        digest = hashlib.sha256()
+        update_digest(digest, (
+            _molecule_static_fingerprint(self.mol), self.mol.atom_coords(unit="Bohr"),
+            self._projector_basis, str(device),
+        ))
+        return digest.hexdigest(), device
+
+    def _refresh_descriptor(self) -> str:
+        """Keep projection and derivative integrals bound to the current molecule."""
+        token, device = self._descriptor_state_token()
+        if token != self._descriptor_token or self._descriptor.mol is not self.mol:
+            self._clear_cached_results()
+            descriptor = AtomicDensityDescriptor(self.mol, self._projector_basis, device=device)
+            if not self._is_spin_model:
+                validate_model(self.model, descriptor.projector_basis, descriptor.n_features)
+            self._descriptor, self._descriptor_token = descriptor, token
+        return token
 
     def _clear_cached_results(self) -> None:
         self.e_base = None
@@ -630,10 +257,14 @@ class GPUDeePHF:
 
     @property
     def n_descriptor_atoms(self) -> int:
+        self._validate_reference()
+        self._refresh_descriptor()
         return self._descriptor.n_descriptor_atoms
 
     @property
     def n_descriptor_features(self) -> int:
+        self._validate_reference()
+        self._refresh_descriptor()
         return self._descriptor.n_features
 
     @property
@@ -667,12 +298,15 @@ class GPUDeePHF:
             return digest.hexdigest()
         return model_state_fingerprint(self.model)
 
-    def _state_cache_token(self) -> str:
+    def _state_cache_token(self, descriptor_token=None) -> str:
         from .workflow import _reference_state_fingerprint
 
+        if descriptor_token is None:
+            descriptor_token, _ = self._descriptor_state_token()
         digest = hashlib.sha256()
         update_digest(digest, (
             _reference_state_fingerprint(self.reference),
+            descriptor_token,
             self._model_cache_fingerprint(),
         ))
         return digest.hexdigest()
@@ -829,8 +463,8 @@ class GPUDeePHF:
 
     def _evaluate_model(self) -> None:
         try:
-            _validate_gpu_reference_contract(self.reference, self.reference_family)
-            token = self._state_cache_token()
+            self._validate_reference()
+            token = self._state_cache_token(self._refresh_descriptor())
         except Exception:
             self._clear_cached_results()
             raise
@@ -898,23 +532,6 @@ class GPUDeePHF:
     def correction_sensitivity(self) -> np.ndarray:
         self._evaluate_model()
         return self._sensitivity.detach().cpu().numpy().copy()
-
-    def _solver_controls(self, options) -> tuple[float, int, float]:
-        tolerance = float(
-            options.get(
-                "cphf_tolerance",
-                getattr(self.reference, "conv_tol_cpscf", 1.0e-12),
-            )
-        )
-        max_cycle = int(options.get("max_cycle", 100))
-        level_shift = float(options.get("level_shift", 0.0))
-        if tolerance <= 0.0 or not np.isfinite(tolerance):
-            raise ValueError("cphf_tolerance must be finite and positive")
-        if max_cycle <= 0:
-            raise ValueError("max_cycle must be positive")
-        if level_shift < 0.0 or not np.isfinite(level_shift):
-            raise ValueError("level_shift must be finite and nonnegative")
-        return tolerance, max_cycle, level_shift
 
     def _overlap_mo_derivative_restricted(self, coefficient, occupation, shape):
         import cupy
@@ -1016,15 +633,17 @@ class GPUDeePHF:
         return hessian
 
     def _density_response(self, options, *, return_spin_components: bool = False):
-        import cupy
-
-        tolerance, max_cycle, level_shift = self._solver_controls(options)
+        tolerance, max_cycle, level_shift = _solver_controls(self.reference, options)
         coefficient = self.reference.mo_coeff
         occupation = self.reference.mo_occ
+        restricted = self.reference_family in RESTRICTED_FAMILIES
+        _validate_response_occupations(occupation, restricted=restricted)
+        import cupy
+
         hessian = self._prepare_hessian_driver()
         h1mo = hessian.make_h1(coefficient, occupation)
         vind = hessian.gen_vind(coefficient, occupation)
-        if self.reference_family in RESTRICTED_FAMILIES:
+        if restricted:
             from gpu4pyscf.scf import cphf
 
             perturbation_shape = h1mo.shape[:2]
@@ -1100,164 +719,29 @@ class GPUDeePHF:
         return result
 
     def _zvector_response_gradient(self, potentials_cp, options):
-        """Single merged scalar Z-vector orbital-relaxation gradient on GPU.
-
-        Handles both restricted (1 potential matrix, w=2) and unrestricted
-        (2 spin potential matrices V_alpha, V_beta, w=1) references using
-        GPU4PySCF Hessian().gen_vind and make_h1.
-        """
-        import cupy
-
-        if "cphf_tolerance" not in options:
-            default_rtol = min(float(getattr(self.reference, "conv_tol_cpscf", 1.0e-10)), 1.0e-10)
-            options = {**options, "cphf_tolerance": default_rtol}
-        rtol, max_cycle, level_shift = self._solver_controls(options)
-        coefficient = self.reference.mo_coeff
-        occupation = self.reference.mo_occ
-        mo_energy = self.reference.mo_energy
-        hessian = self._prepare_hessian_driver()
-        # make_h1 includes the moving-grid XC response in the nuclear perturbation.
-        h1mo = hessian.make_h1(coefficient, occupation)
-        vind = hessian.gen_vind(coefficient, occupation)
-
+        """Evaluate one merged orbital-relaxation gradient and record its cost."""
         restricted = self.reference_family in RESTRICTED_FAMILIES
-        weight = 2.0 if restricted else 1.0
-        if restricted:
-            coeffs = (coefficient,)
-            occs = (occupation,)
-            energies = (mo_energy,)
-            h1s = (h1mo,)
-            s1s = (
-                self._overlap_mo_derivative_restricted(
-                    coefficient, occupation, h1mo.shape
-                ),
-            )
-            pots = (0.5 * (potentials_cp + potentials_cp.T),)
-        else:
-            coeffs = (coefficient[0], coefficient[1])
-            occs = (occupation[0], occupation[1])
-            energies = (mo_energy[0], mo_energy[1])
-            h1s = (h1mo[0], h1mo[1])
-            s1s = self._overlap_mo_derivative_unrestricted(
-                coefficient, occupation, (h1mo[0].shape, h1mo[1].shape)
-            )
-            pots = tuple(0.5 * (p + p.T) for p in potentials_cp)
-
-        occ_idx = [o > 0 for o in occs]
-        vir_idx = [~idx for idx in occ_idx]
-        nmo = [int(c.shape[1]) for c in coeffs]
-        nocc = [int(cupy.count_nonzero(idx)) for idx in occ_idx]
-        nvir = [nm - no for nm, no in zip(nmo, nocc)]
-        vo_sizes = [nv * no for nv, no in zip(nvir, nocc)]
-        full_sizes = [nm * no for nm, no in zip(nmo, nocc)]
-
-        rhs_blocks = []
-        gap_blocks = []
-        for s in range(len(coeffs)):
-            c_occ = coeffs[s][:, occ_idx[s]]
-            c_vir = coeffs[s][:, vir_idx[s]]
-            vo_v = c_vir.T @ pots[s] @ c_occ
-            rhs_blocks.append((2.0 * weight * vo_v).ravel())
-            e_occ = energies[s][occ_idx[s]]
-            e_vir = energies[s][vir_idx[s]]
-            gap_blocks.append((e_vir[:, None] - e_occ[None, :]).ravel())
-
-        rhs_z = cupy.concatenate(rhs_blocks)
-        gaps = cupy.concatenate(gap_blocks)
-        diag = gaps + level_shift
-        n_vo = int(rhs_z.size)
-
-        def _embed_vo(vo_cp):
-            full_blocks = []
-            offset = 0
-            for s in range(len(coeffs)):
-                sz = vo_sizes[s]
-                v_blk = vo_cp[offset : offset + sz].reshape(nvir[s], nocc[s])
-                offset += sz
-                f_blk = cupy.zeros((nmo[s], nocc[s]), dtype=cupy.float64)
-                f_blk[vir_idx[s], :] = v_blk
-                full_blocks.append(f_blk.reshape(1, full_sizes[s]))
-            return cupy.concatenate(full_blocks, axis=1)
-
-        def _extract_blocks(full_out):
-            vo_list, oo_list = [], []
-            foff = 0
-            for s in range(len(coeffs)):
-                fsz = full_sizes[s]
-                f_blk = full_out[0, foff : foff + fsz].reshape(nmo[s], nocc[s])
-                foff += fsz
-                vo_list.append(f_blk[vir_idx[s], :])
-                oo_list.append(f_blk[occ_idx[s], :])
-            return vo_list, oo_list
-
-        def _apply_response(x_cp):
-            vo_list, oo_list = _extract_blocks(vind(_embed_vo(x_cp)))
-            return gaps * x_cp + cupy.concatenate([v.ravel() for v in vo_list]), oo_list
-
-        def _matvec_cp(x_cp):
-            return _apply_response(x_cp)[0]
-
-        diag_safe = cupy.where(
-            cupy.abs(diag) >= 1.0e-3, diag, cupy.where(diag >= 0.0, 1.0e-3, -1.0e-3)
+        overlap_derivative = (
+            self._overlap_mo_derivative_restricted if restricted
+            else self._overlap_mo_derivative_unrestricted
         )
-        total_max_iter = max(max_cycle, 200)
-        z_cp, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
-            _matvec_cp, rhs_z, lambda x: x / diag_safe, cupy,
-            rtol=rtol, max_iter=total_max_iter, restart=min(total_max_iter, n_vo),
+        grad_resp, matvecs = solve_gpu_zvector_response(
+            self.reference,
+            potentials_cp,
+            options,
+            restricted=restricted,
+            prepare_hessian=self._prepare_hessian_driver,
+            overlap_derivative=overlap_derivative,
         )
-        if not converged or not bool(cupy.isfinite(z_cp).all()):
-            raise DeePHFCapabilityError(
-                f"GPU scalar Z-vector GMRES failed (matvecs={matvecs}, "
-                f"relative preconditioned residual={rel_res:.3e}, rtol={rtol:.3e})"
-            )
-
-        # The OO contraction already needs vind(z). Its VO block also checks
-        # the true preconditioned residual without an extra Hessian application.
-        az_cp, pi_oo_list = _apply_response(z_cp)
-        residual_norm = cupy.linalg.norm((rhs_z - az_cp) / diag_safe)
-        target_norm = rtol * cupy.linalg.norm(rhs_z / diag_safe)
-        if not bool(residual_norm <= target_norm):
-            raise DeePHFCapabilityError(
-                f"GPU scalar Z-vector GMRES residual {float(residual_norm):.3e} "
-                f"exceeds target {float(target_norm):.3e} after {matvecs} matvecs"
-            )
-
-        grad_resp = cupy.zeros((self.mol.natm, 3), dtype=cupy.float64)
-        offset = 0
-        for s in range(len(coeffs)):
-            sz = vo_sizes[s]
-            z_s = z_cp[offset : offset + sz].reshape(nvir[s], nocc[s])
-            offset += sz
-            c_occ = coeffs[s][:, occ_idx[s]]
-            e_occ = energies[s][occ_idx[s]]
-            h1_vo = h1s[s][:, :, vir_idx[s], :]
-            s1_vo = s1s[s][:, :, vir_idx[s], :]
-            s1_oo = s1s[s][:, :, occ_idx[s], :]
-
-            # 1) VO response: -Tr[z^T (h1_vo - s1_vo * eps_occ)]
-            grad_resp -= cupy.einsum("ai,bxai->bx", z_s, h1_vo - s1_vo * e_occ[None, None, None, :])
-            # 2) OO Pulay and induced-potential response from S1_oo (0.5 factor matches PySCF/GPU4PySCF vind convention).
-            oo_v = c_occ.T @ pots[s] @ c_occ
-            grad_resp -= weight * cupy.einsum("ij,bxij->bx", oo_v, s1_oo)
-            grad_resp += 0.5 * cupy.einsum("ij,bxij->bx", pi_oo_list[s], s1_oo)
-
         self._operation_counts["gpu_zvector_solves"] = 1
-        self._operation_counts["gpu_zvector_matvecs"] = int(matvecs)
+        self._operation_counts["gpu_zvector_matvecs"] = matvecs
         return grad_resp
 
     def _analytic_gradient(
         self, atom_indices=None, response_options=None, *, backend="direct"
     ) -> np.ndarray:
-        try:
-            _validate_gpu_reference_contract(self.reference, self.reference_family)
-        except DeePHFCapabilityError:
-            self._clear_cached_results()
-            raise
+        effective_options = self._gradient_solver_options(backend, response_options)
         self._evaluate_model()
-        effective_options = {
-            **self.response_options,
-            **_validate_response_options(response_options),
-        }
         option_key = (backend, tuple(sorted(effective_options.items())))
         if (
             self._gradient is None
@@ -1336,6 +820,18 @@ class GPUDeePHF:
         diagnostics["s2"] = round(diagnostics["s2"], 5)
         return diagnostics
 
+    def _gradient_solver_options(self, backend, overrides) -> dict:
+        options = {**self.response_options, **(overrides or {})}
+        if backend == "direct":
+            return _validate_response_options(options)
+        adjoint_options = getattr(self, "adjoint_options", {})
+        for source, controls in (("response", options), ("adjoint", adjoint_options)):
+            unknown = sorted(set(controls) - _ZVECTOR_RESPONSE_OPTIONS)
+            if unknown:
+                raise ValueError(f"unsupported GPU zvector {source} options: {', '.join(unknown)}")
+        # Keep supported response settings as defaults for existing GPU callers.
+        return {**self.response_options, **adjoint_options, **(overrides or {})}
+
     def nuc_grad_method(
         self,
         *,
@@ -1347,9 +843,7 @@ class GPUDeePHF:
             raise DeePHFCapabilityError(
                 "GPU-native DeePHF supports 'direct' and 'zvector' analytic-gradient backends"
             )
-        if backend_options:
-            merged = {**self.response_options, **backend_options}
-            _validate_response_options(merged)
+        self._gradient_solver_options(backend, backend_options)
         return GPUDeePHFGradients(self, backend=backend, options=backend_options)
 
     def gradient(self, *, backend="direct", **backend_options) -> np.ndarray:
