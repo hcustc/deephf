@@ -8,10 +8,12 @@ from unittest.mock import Mock
 
 import numpy as np
 import pytest
+import torch
 from pyscf import dft, gto, lib, mcscf, scf
 
+from deepks.deephf import gpu_method, workflow
 from deepks.deephf.capabilities import DeePHFCapabilityError
-from deepks.deephf.contracts import RootContinuityError
+from deepks.deephf.contracts import RootContinuityError, occupied_coefficients
 from deepks.deephf.gpu_method import (
     GPUDeePHF,
     _gpu_preconditioned_gmres,
@@ -19,7 +21,12 @@ from deepks.deephf.gpu_method import (
     build_gpu_df_ks_reference,
     gpu_reference_family,
 )
-from deepks.deephf.state_tracker import StateTracker
+from deepks.deephf.gpu_scanner import (
+    GPUDeePHFFiniteDifferenceScanner,
+    GPUDeePHFGradientScanner,
+)
+from deepks.deephf.state_tracker import StateTracker, occupied_subspace_min_sigma
+from deepks.model.spin import SpinCorrNet, SpinEnsemble
 
 
 @pytest.fixture(scope="module", autouse=True)
@@ -135,6 +142,84 @@ def test_gpu_state_diagnostics_with_and_without_history(reference):
     assert gpu_reference_family(reference) is None
 
 
+@pytest.mark.parametrize("spin_family", ["uhf", "uks"])
+def test_broken_symmetry_singlet_reports_spin_contamination(spin_family):
+    mol = gto.M(atom="H 0 0 0; H 0 0 4", unit="Angstrom", basis="sto-3g", verbose=0)
+    unrestricted, restricted = (
+        (scf.UHF(mol), scf.RHF(mol)) if spin_family == "uhf" else (dft.UKS(mol), dft.RKS(mol))
+    )
+    if spin_family == "uks":
+        unrestricted.grids.level = restricted.grids.level = 0
+    unrestricted.kernel(dm0=np.array([np.diag([1., 0.]), np.diag([0., 1.])]))
+    restricted.kernel()
+    assert unrestricted.converged and restricted.converged
+    assert unrestricted.mo_occ.ndim == 2 and mol.spin == 0
+    expected = unrestricted.spin_square()[0]
+    assert expected == pytest.approx(1.0, abs=1e-3)
+
+    # Embed the restricted solution in the same two-channel representation.
+    closed_shell = unrestricted.copy()
+    closed_shell.mo_coeff = np.stack([restricted.mo_coeff] * 2)
+    closed_shell.mo_occ = np.stack([restricted.mo_occ / 2] * 2)
+    tracker = StateTracker(min_sigma_warn=0.0)
+    first = tracker.record(closed_shell)
+    assert first["s2"] == 0.0
+    with pytest.raises(RootContinuityError, match="s2_jump"):
+        tracker.record(unrestricted, require_continuity=True)
+    assert tracker.history == [first]
+    tracked = tracker.record(unrestricted)
+    method = GPUDeePHF.__new__(GPUDeePHF)
+    method.reference = unrestricted
+    assert method.state_diagnostics()["s2"] == tracked["s2"] == pytest.approx(expected, abs=5.1e-6)
+    assert any(w.startswith("s2_jump(") for w in tracked["warnings"])
+
+
+@pytest.mark.parametrize("empty_channel", [False, True], ids=["lost-orbital", "empty-channel"])
+def test_state_tracker_rejects_occupied_rank_loss(empty_channel):
+    element = "H" if empty_channel else "He"
+    mol = gto.M(atom=f"{element} 0 0 0; {element} 0 0 2", basis="sto-3g", verbose=0)
+    previous = (scf.UHF(mol) if empty_channel else scf.RHF(mol)).run()
+    candidate = previous.copy()
+    candidate.mo_occ = previous.mo_occ.copy()
+    candidate.mo_occ[1] = 0  # Remove one spatial orbital or the entire beta channel.
+    with pytest.raises(ValueError, match="occupied channel"):
+        occupied_subspace_min_sigma(
+            mol, previous.mo_coeff, previous.mo_occ, mol, candidate.mo_coeff, candidate.mo_occ
+        )
+
+    tracker = StateTracker()
+    first = tracker.record(previous)
+    with pytest.raises(RootContinuityError, match="root_switch.*occupied_rank_change"):
+        tracker.record(candidate, require_continuity=True)
+    assert tracker.history == [first]
+    assert tracker.record(previous, require_continuity=True)["min_sigma_occ"] == 1.0
+    recorded = tracker.record(candidate)
+    assert recorded["min_sigma_occ"] == 0.0
+    assert recorded["healthy"] is False
+    assert any(w.startswith("root_switch(occupied_rank_change=") for w in recorded["warnings"])
+
+
+def test_state_tracker_gates_on_unrounded_overlap():
+    mol = gto.M(atom="H 0 0 0; H 0 0 1", basis="sto-3g", verbose=0)
+    previous = scf.RHF(mol).run()
+    candidate = previous.copy()
+    cosine = 0.699996
+    sine = np.sqrt(1 - cosine**2)
+    candidate.mo_coeff = previous.mo_coeff @ np.array([[cosine, -sine], [sine, cosine]])
+    raw = occupied_subspace_min_sigma(
+        mol, previous.mo_coeff, previous.mo_occ, mol, candidate.mo_coeff, candidate.mo_occ
+    )
+    assert raw == pytest.approx(cosine, abs=1e-12)
+    tracker = StateTracker(min_sigma_warn=0.70)
+    first = tracker.record(previous)
+    with pytest.raises(RootContinuityError, match="root_switch"):
+        tracker.record(candidate, require_continuity=True)
+    assert tracker.history == [first]
+    recorded = tracker.record(candidate)
+    assert recorded["min_sigma_occ"] == 0.70
+    assert recorded["healthy"] is False
+
+
 def test_gpu_zvector_driver_forwards_backend_and_options():
     method = GPUDeePHF.__new__(GPUDeePHF)
     method.reference = SimpleNamespace(mol=None)
@@ -146,6 +231,47 @@ def test_gpu_zvector_driver_forwards_backend_and_options():
     method._analytic_gradient.assert_called_once_with(
         [1], backend="zvector", response_options={"max_cycle": 30}
     )
+
+
+@pytest.mark.parametrize("family", ["rks", "uks"])
+@pytest.mark.parametrize("alignment", [1, 128, 192])
+def test_hessian_driver_uses_aligned_scf_quadrature(family, alignment):
+    cache = object()
+    primary = SimpleNamespace(
+        alignment=alignment, coords=cache, weights=cache, non0tab=cache,
+        atom_grid={"H": (20, 50)}, prune=None, level=3, cutoff=1e-15,
+    )
+    coarse = SimpleNamespace(atom_grid=(50, 194))
+    class MockKS:
+        def __getstate__(self):
+            state = dict(self.__dict__)
+            state["_numint"] = None
+            return state
+
+    reference = MockKS()
+    numint = object()
+    reference.grids = primary
+    reference.cphf_grids = coarse
+    reference.with_df = True
+    reference._numint = numint
+    driver = SimpleNamespace(base=reference)
+    reference.Hessian = lambda: driver
+    method = GPUDeePHF.__new__(GPUDeePHF)
+    method.reference, method.reference_family = reference, family
+
+    assert method._prepare_hessian_driver() is driver
+    assert driver.auxbasis_response == 1 and driver.grid_response is True
+    assert driver.base is not reference and driver.base.cphf_grids is None
+    assert driver.base._numint is numint
+    assert driver.base.grids is driver.grids and driver.grids is not primary
+    assert driver.grids.alignment == 128
+    for name in ("atom_grid", "prune", "level", "cutoff"):
+        assert getattr(driver.grids, name) == getattr(primary, name)
+    for name in ("coords", "weights", "non0tab"):
+        assert getattr(primary, name) is cache
+        assert getattr(driver.grids, name) is (cache if alignment == 128 else None)
+    assert reference.grids is primary and primary.alignment == alignment
+    assert reference.cphf_grids is coarse
 
 
 @pytest.mark.parametrize("diagonal", [[1., 2., 3.], [1.e-4, -5.e-4, 1.]])
@@ -309,16 +435,214 @@ def test_gpu_zvector_raises_when_matvec_budget_is_exhausted(monkeypatch):
         method._zvector_response_gradient(potential, {"max_cycle": 1})
 
 
-@pytest.mark.parametrize(
-    ("family", "module"),
-    [("rhf", "scf.hf"), ("uhf", "scf.uhf"), ("rks", "dft.rks"), ("uks", "dft.uks")],
-)
-def test_gpu_family_with_df_wrappers(family, module):
+def _mock_gpu_types(family):
+    module = {"rhf": "scf.hf", "uhf": "scf.uhf", "rks": "dft.rks", "uks": "dft.uks"}[family]
     base = type(family.upper(), (), {"__module__": f"gpu4pyscf.{module}"})
-    inherited = type("DFReference", (base,), {})
+    df_base = type("_DFHF", (), {"__module__": "gpu4pyscf.df.df_jk"})
+    wrapped = type(f"DF{base.__name__}", (df_base, base), {
+        "with_df": object(),
+        "undo_df": lambda self: base(),
+    })
+    return base, wrapped
+
+
+@pytest.mark.parametrize("family", ["rhf", "uhf", "rks", "uks"])
+def test_gpu_family_with_df_wrappers(family):
+    base, wrapped = _mock_gpu_types(family)
     assert gpu_reference_family(base()) == family
-    assert gpu_reference_family(inherited()) == family
-    assert gpu_reference_family(SimpleNamespace(undo_df=base)) == family
+    assert gpu_reference_family(wrapped()) == family
+    assert gpu_reference_family(type("Custom", (base,), {})()) is None
+    assert gpu_reference_family(type("Smearing", (wrapped,), {})()) is None
+    assert gpu_reference_family(SimpleNamespace(with_df=True, undo_df=base)) is None
+    for cls in (base, wrapped):
+        only_dfj = cls()
+        only_dfj.only_dfj = True
+        assert gpu_reference_family(only_dfj) is None
+
+
+@pytest.mark.parametrize(("name", "module", "parent"), [
+    ("ROHF", "scf.rohf", "rhf"), ("ROKS", "dft.roks", "rks"),
+])
+def test_gpu_family_rejects_restricted_open_shell(name, module, parent):
+    base, wrapped = _mock_gpu_types(parent)
+    open_shell = type(name, (base,), {"__module__": f"gpu4pyscf.{module}"})
+    df_open_shell = type(f"DF{name}", (wrapped.__bases__[0], open_shell), {
+        "with_df": object(),
+        "undo_df": lambda self: open_shell(),
+    })
+    assert gpu_reference_family(open_shell()) is None
+    assert gpu_reference_family(df_open_shell()) is None
+
+
+def _mock_gpu_ks(mol, family, xc="pbe", auxbasis="weigend"):
+    # CPU orbitals supply valid densities and continuity evidence for the GPU API tests.
+    orbitals = (scf.RHF(mol) if family == "rks" else scf.UHF(mol)).run()
+    _, wrapped = _mock_gpu_types(family)
+    reference = wrapped()
+    reference.mol, reference.converged, reference.e_tot = mol, orbitals.converged, orbitals.e_tot
+    reference.mo_coeff, reference.mo_occ = orbitals.mo_coeff, orbitals.mo_occ
+    reference.mo_energy = orbitals.mo_energy
+    reference.xc, reference.verbose = xc, 0
+    reference.with_df = SimpleNamespace(auxbasis=auxbasis)
+    reference.grids = SimpleNamespace(alignment=128)
+    reference.make_rdm1 = lambda: orbitals.make_rdm1(reference.mo_coeff, reference.mo_occ)
+    reference.kernel = Mock()
+    return reference
+
+
+@pytest.fixture
+def h2():
+    return gto.M(atom="H 0 0 0; H 0 0 0.8", basis="sto-3g", verbose=0)
+
+
+@pytest.fixture
+def gpu_spin_on_cpu(monkeypatch):
+    monkeypatch.setattr(gpu_method, "require_cuda_device", lambda device: torch.device("cpu"))
+    monkeypatch.setattr(gpu_method, "torch_from_array", lambda array, *, device: torch.as_tensor(array))
+    monkeypatch.setitem(sys.modules, "cupy", np)
+
+
+def _spin_model(*, ensemble=False, elem_table=None):
+    torch.manual_seed(23)
+
+    def member():
+        return SpinCorrNet([[0, [0.6, 1.0]]], (5,), elem_table=elem_table).double().eval()
+
+    return SpinEnsemble([member(), member()]) if ensemble else member()
+
+
+@pytest.mark.parametrize(("family", "occupation"), [
+    ("rks", [1.75, .25]),
+    ("rks", [2., 2.]),
+    ("rks", [[2., 0.]]),
+    ("uks", [[.9, .1], [1., 0.]]),
+    ("uks", [[1., 1.], [0., 0.]]),
+    ("uks", [[1., 0.], [1., np.nan]]),
+    ("uks", [[1. + 0j, 0.], [1., 0.]]),
+    ("uks", [2., 0.]),
+])
+def test_gpu_method_rejects_invalid_occupations(h2, gpu_spin_on_cpu, family, occupation):
+    reference = _mock_gpu_ks(h2, family)
+    method = workflow.make_deephf(reference, _spin_model())
+    reference.mo_occ = np.array(occupation)
+    for evaluate in (method.kernel, method.gradient):
+        with pytest.raises(DeePHFCapabilityError, match="integer occupations"):
+            evaluate()
+    with pytest.raises(DeePHFCapabilityError, match="integer occupations"):
+        workflow.make_deephf(reference, _spin_model())
+
+
+def test_gpu_method_rechecks_only_dfj_after_construction(h2, gpu_spin_on_cpu):
+    reference = _mock_gpu_ks(h2, "rks")
+    method = workflow.make_deephf(reference, _spin_model())
+    reference.only_dfj = True
+    for evaluate in (method.kernel, method.gradient):
+        with pytest.raises(DeePHFCapabilityError, match="Coulomb and exchange"):
+            evaluate()
+
+
+@pytest.mark.parametrize("family", ["rks", "uks"])
+@pytest.mark.parametrize("ensemble", [False, True], ids=["corrnet", "ensemble"])
+def test_public_gpu_df_ks_spin_factory_and_evaluator(h2, gpu_spin_on_cpu, monkeypatch, family, ensemble):
+    reference = _mock_gpu_ks(h2, family)
+    model = _spin_model(ensemble=ensemble)
+    expected_energy = reference.e_tot + model.correction_from_density(h2, reference.make_rdm1())
+    native_gradient = np.full((h2.natm, 3), 0.25)
+    monkeypatch.setattr(
+        GPUDeePHF, "_native_gradient_driver", lambda self: Mock(**{"kernel.return_value": native_gradient})
+    )
+    monkeypatch.setattr(
+        GPUDeePHF, "_zvector_response_gradient", lambda self, potential, opts: np.zeros_like(native_gradient)
+    )
+    options = {"cphf_tolerance": 1e-9}
+    method = workflow.make_deephf(reference, model, response_options=options)
+    assert type(method) is gpu_method.GPU_METHOD_CLASSES[family]
+    assert method.response_options == options
+    assert method.kernel() == pytest.approx(expected_energy)
+    expected_gradient = native_gradient + method._spin_explicit
+    with pytest.raises(ValueError, match="projector basis differs"):
+        workflow.make_deephf(reference, model, projector_basis=[[0, [0.7, 1.0]]])
+    energy = workflow._evaluate_reference(reference, model, energy_only=True)
+    result = workflow._evaluate_reference(reference, model, backend="zvector")
+    assert energy["e_tot"] == pytest.approx(expected_energy)
+    assert set(energy) == {"converged", "e_base", "e_corr", "e_tot"}
+    assert result["e_tot"] == pytest.approx(expected_energy)
+    np.testing.assert_allclose(result["descriptor"], method.descriptor())
+    np.testing.assert_allclose(result["gradient"], expected_gradient, atol=1e-14)
+    np.testing.assert_allclose(result["force"], -expected_gradient, atol=1e-14)
+
+
+@pytest.mark.parametrize("mutation", ["member", "orbitals", "energy"])
+def test_gpu_spin_cache_tracks_ensemble_and_reference_state(h2, gpu_spin_on_cpu, mutation):
+    reference = _mock_gpu_ks(h2, "rks")
+    model = _spin_model(ensemble=True)
+    method = workflow.make_deephf(reference, model)
+    first_gradient = np.zeros((h2.natm, 3))
+    second_gradient = np.full_like(first_gradient, 0.25)
+    driver = Mock()
+    driver.kernel.side_effect = [first_gradient, second_gradient]
+    method._native_gradient_driver = Mock(return_value=driver)
+    method._zvector_response_gradient = Mock(return_value=np.zeros_like(first_gradient))
+    energy = method.kernel()
+    initial = first_gradient + method._spin_explicit
+    np.testing.assert_allclose(method.gradient(backend="zvector"), initial, atol=1e-14)
+    np.testing.assert_allclose(method.gradient(backend="zvector"), initial, atol=1e-14)
+    assert driver.kernel.call_count == 1
+
+    if mutation == "member":
+        with torch.no_grad():
+            model.members[0].network.energy_const.add_(2.0)
+        expected_energy = energy + 1.0
+    elif mutation == "energy":
+        reference.e_tot += 0.75
+        expected_energy = energy + 0.75
+    else:
+        reference.mo_coeff = reference.mo_coeff @ np.array([[0.8, -0.6], [0.6, 0.8]])
+        expected_energy = reference.e_tot + model.correction_from_density(h2, reference.make_rdm1())
+        assert abs(expected_energy - energy) > 1e-6
+    assert method.kernel() == pytest.approx(expected_energy)
+    assert method._gradient is None and method._gradient_token is None
+    # Rotating the orbitals can also change the explicit projector contribution.
+    updated = method.gradient(backend="zvector")
+    np.testing.assert_allclose(updated, second_gradient + method._spin_explicit, atol=1e-14)
+    assert driver.kernel.call_count == 2
+
+
+def test_gpu_spin_failed_evaluation_leaves_cache_empty(h2, gpu_spin_on_cpu):
+    reference = _mock_gpu_ks(h2, "rks")
+    model = _spin_model(elem_table=([2], [0.1]))
+    method = workflow.make_deephf(reference, model)
+    with pytest.raises(KeyError):
+        method.kernel()
+    assert method._workspace is method.e_tot is method._cache_token is None
+    assert method._density is method._spin_potential is method._descriptor_values is None
+    model.network.elem_dict[1] = 0.2
+    expected = reference.e_tot + model.correction_from_density(h2, reference.make_rdm1())
+    assert method.kernel() == pytest.approx(expected)
+
+
+def test_gpu_scalar_failed_evaluation_leaves_cache_empty(h2, gpu_spin_on_cpu):
+    reference = _mock_gpu_ks(h2, "rks")
+    method = workflow.make_deephf(reference, None, projector_basis=[[0, [0.6, 1.0]]])
+    method._element_constant = Mock(side_effect=[KeyError(1), 0.0])
+    with pytest.raises(KeyError):
+        method.kernel()
+    assert (method.e_base, method.e_corr, method.e_tot) == (None, None, None)
+    assert method._workspace is method._density is method._cache_token is None
+    assert method.kernel() == pytest.approx(reference.e_tot)
+
+
+def test_gpu_controlled_calculation_rejects_model_mutation(h2, gpu_spin_on_cpu):
+    reference = _mock_gpu_ks(h2, "rks")
+    model = _spin_model(ensemble=True)
+    method = workflow.make_deephf(reference, model)
+    with pytest.raises(DeePHFCapabilityError, match="scientific state changed"):
+        with method._controlled_calculation():
+            initial = method.kernel()
+            with torch.no_grad():
+                model.members[0].network.energy_const.add_(2.0)
+    assert method._workspace is method.e_tot is method._cache_token is None
+    assert method.kernel() == pytest.approx(initial + 1.0)
 
 
 @pytest.fixture
@@ -328,7 +652,9 @@ def gpu_ks_factories(monkeypatch):
         rks=SimpleNamespace(RKS=rks), uks=SimpleNamespace(UKS=uks)
     )
     monkeypatch.setitem(sys.modules, "gpu4pyscf.dft", dft_module)
-    monkeypatch.setitem(sys.modules, "cupy", Mock())
+    cupy = Mock()
+    cupy.asarray.side_effect = np.asarray
+    monkeypatch.setitem(sys.modules, "cupy", cupy)
     return rks, uks
 
 
@@ -360,12 +686,144 @@ def test_gpu_df_ks_builder_forwards_settings(gpu_ks_factories, spin, monkeypatch
     mf.get_grad.assert_not_called()
     assert capsys.readouterr().err == ""
     assert mf.grids.atom_grid == (30, 110) and mf.grids.prune is None
+    assert mf.cphf_grids is None
     assert (mf.disp, mf.conv_tol, mf.conv_tol_grad, mf.max_cycle) == (
         "d3bj",
         1e-9,
         1e-5,
         35,
     )
+
+
+def test_gpu_df_ks_builder_accepts_unrestricted_singlet(gpu_ks_factories, h2):
+    rks, uks = gpu_ks_factories
+    mf = uks.return_value.density_fit.return_value
+    mf.converged = True
+    result = build_gpu_df_ks_reference(h2, unrestricted=True, verbose=4)
+    assert result is mf
+    uks.assert_called_once_with(h2, xc="wb97x")
+    rks.assert_not_called()
+    assert mf.init_guess_breaksym == 1 and mf.verbose == 4
+    assert mf._deepks_df_ks_spec["unrestricted"] is True
+    assert mf._deepks_df_ks_spec["family"] == "uks"
+    with pytest.raises(ValueError, match="restricted DF-KS requires molecular spin zero"):
+        build_gpu_df_ks_reference(SimpleNamespace(spin=1), unrestricted=False)
+
+
+@pytest.mark.parametrize(("family", "seed_kind", "backend", "device"), [
+    ("rks", "dm0", None, None),
+    ("uks", "initial_reference", "gpu4pyscf", "cuda"),
+])
+def test_evaluate_molecule_routes_to_gpu_df_ks_builder(
+    h2, gpu_spin_on_cpu, monkeypatch, family, seed_kind, backend, device,
+):
+    reference = _mock_gpu_ks(h2, family)
+    native_build = Mock(return_value=reference)
+    monkeypatch.setattr(workflow, "build_gpu_df_ks_reference", native_build)
+    seed = reference.make_rdm1() if seed_kind == "dm0" else reference
+    model = _spin_model()
+    dft_args = {"xc": "pbe", "disp": None, "atom_grid": {"H": (30, 110)}}
+    scf_args = {"conv_tol": 1e-9, "conv_tol_grad": 1e-6, "max_cycle": 50}
+    result = workflow.evaluate_molecule(
+        h2, model, family=family, density_fit=True, scf_backend=backend, scf_device=device,
+        energy_only=True, dft_args=dft_args, scf_args=scf_args, verbose=3, **{seed_kind: seed},
+    )
+    native_build.assert_called_once_with(
+        h2, unrestricted=(family == "uks"), auxbasis="def2-svp-jkfit",
+        dm0=None if seed_kind != "dm0" else seed,
+        initial_reference=None if seed_kind != "initial_reference" else seed,
+        verbose=3, **dft_args, **scf_args,
+    )
+    expected_energy = reference.e_tot + model.correction_from_density(h2, reference.make_rdm1())
+    assert result["e_tot"] == pytest.approx(expected_energy)
+
+
+def _use_mock_uks_factory(factory, generated):
+    def create(mol, *, xc):
+        reference = _mock_gpu_ks(mol, "uks", xc=xc)
+        generated.append(reference)
+
+        def density_fit(*, auxbasis):
+            reference.with_df.auxbasis = auxbasis
+            return reference
+
+        return SimpleNamespace(density_fit=density_fit)
+
+    factory.side_effect = create
+
+
+def test_gpu_df_ks_builder_validates_and_projects_an_initial_reference(h2, gpu_ks_factories):
+    _, uks = gpu_ks_factories
+    generated = []
+    _use_mock_uks_factory(uks, generated)
+    seed = _mock_gpu_ks(h2, "uks", xc="pbe", auxbasis="weigend")
+    molecule = h2.set_geom_(h2.atom_coords() * 1.1, unit="Bohr", inplace=False)
+    target = workflow.build_reference(
+        molecule, "uks", density_fit=True, auxbasis="weigend", dft_args={"xc": "pbe"},
+        initial_reference=seed,
+    )
+    expected = scf.addons.project_dm_nr2nr(h2, seed.make_rdm1(), molecule)
+    np.testing.assert_allclose(target.kernel.call_args.kwargs["dm0"], expected)
+    with pytest.raises(ValueError, match="functional mismatch"):
+        build_gpu_df_ks_reference(
+            molecule, xc="b3lyp", unrestricted=True, auxbasis="weigend", initial_reference=seed,
+        )
+    assert generated[-1].kernel.call_count == 0
+    with pytest.raises(ValueError, match="supply only one"):
+        build_gpu_df_ks_reference(molecule, dm0=expected, initial_reference=seed)
+
+
+@pytest.mark.parametrize("backend", ["direct", "zvector", "finite_difference"])
+def test_gpu_scanner_preserves_df_ks_hamiltonian(
+    h2, gpu_spin_on_cpu, gpu_ks_factories, monkeypatch, backend,
+):
+    _, uks = gpu_ks_factories
+    generated = []
+    _use_mock_uks_factory(uks, generated)
+    grids = {"H": (30, 110)}
+    reference = build_gpu_df_ks_reference(
+        h2, unrestricted=True, xc="b3lyp", disp="d3bj", auxbasis="weigend",
+        atom_grid=grids, conv_tol=1e-9, conv_tol_grad=1e-6, max_cycle=30,
+        soscf_fallback=False, verbose=3,
+    )
+    spec = reference._deepks_df_ks_spec.copy()
+    grids["H"] = (20, 50)
+    assert spec["atom_grid"] == {"H": (30, 110)}
+    gradient = Mock(return_value=np.zeros((h2.natm, 3)))
+    monkeypatch.setattr(GPUDeePHF, "_analytic_gradient", gradient)
+    method = workflow.make_deephf(reference, _spin_model())
+    if backend == "finite_difference":
+        scanner = GPUDeePHFFiniteDifferenceScanner.from_method(method)
+    else:
+        scanner = method.nuc_grad_method(backend=backend).as_scanner()
+    reference._deepks_df_ks_spec["xc"] = "lda"
+    scanner(h2)
+    displaced = h2.set_geom_(h2.atom_coords() * 1.02, unit="Bohr", inplace=False)
+    scanner(displaced)
+    assert len(scanner.records) == 2 and scanner.converged
+    assert scanner.reference is not reference and scanner.reference.mol is displaced
+    assert all(ref._deepks_df_ks_spec == spec for ref in generated[1:])
+    for ref in generated[1:]:
+        assert ref.xc == "b3lyp" and ref.disp == "d3bj"
+        assert ref.with_df.auxbasis == "weigend" and ref.grids.atom_grid == spec["atom_grid"]
+        assert gpu_reference_family(ref) == "uks" and ref.init_guess_breaksym == 1
+        assert ref.kernel.call_args.kwargs["dm0"] is not None
+    if backend == "finite_difference":
+        assert len(generated) > 2
+        gradient.assert_not_called()
+    else:
+        assert len(generated) == gradient.call_count == 2
+        assert all(call.kwargs["backend"] == backend for call in gradient.call_args_list)
+
+
+@pytest.mark.parametrize(("family", "with_df"), [("rhf", True), ("rks", False), ("uks", True)])
+def test_gpu_scanner_rejects_undocumented_df_or_ks_reference(family, with_df):
+    method = GPUDeePHF.__new__(GPUDeePHF)
+    method.reference_family = family
+    method.reference = SimpleNamespace(with_df=object() if with_df else None)
+    for scanner_type in (GPUDeePHFGradientScanner, GPUDeePHFFiniteDifferenceScanner):
+        with pytest.raises(DeePHFCapabilityError, match="reproducible DF or KS settings"):
+            scanner_type.from_method(method)
 
 
 def test_gpu_df_ks_builder_rejects_unconverged_reference(gpu_ks_factories):
