@@ -21,6 +21,8 @@ The `direct` backend constructs the complete coordinate-wise first-order density
 
 The accepted RKS and UKS tier uses normalized `LDA_X + LDA_C_VWN`, native LibXC 7.0.0, and the characterized deterministic unpruned atom-centered grid configured by the public workflow.
 
+For reactive scans with GPU4PySCF DF-RKS or DF-UKS references, `method.gradient(backend="zvector")` includes auxiliary-basis and integration-grid response. Reuse a `deepks.deephf.state_tracker.StateTracker` in `method.state_diagnostics(tracker=tracker)` across geometries to monitor natural-orbital occupations, occupied-subspace continuity, and ⟨S²⟩ for nonzero molecular spin. Pass the lowest orbital-Hessian eigenvalue as `lam_min` to flag a near-singular or unstable state.
+
 The public inference result contains:
 
 - `converged`: native-reference convergence state.
