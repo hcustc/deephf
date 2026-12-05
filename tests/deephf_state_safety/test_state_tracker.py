@@ -1060,11 +1060,15 @@ def test_gpu_scanner_preserves_df_ks_hamiltonian(
     monkeypatch.setattr(GPUDeePHF, "_analytic_gradient", gradient)
     rebuild = Mock(wraps=build_gpu_df_ks_reference)
     monkeypatch.setattr("deepks.deephf.gpu_scanner.build_gpu_df_ks_reference", rebuild)
-    method = workflow.make_deephf(reference, _spin_model())
+    adjoint_options = {"response_grid": 1} if backend == "zvector" else {}
+    backend_options = {"cphf_grid": (50, 194)} if backend == "zvector" else {}
+    driver_options = {"cphf_tolerance": 1e-6} if backend == "zvector" else {}
+    method = workflow.make_deephf(reference, _spin_model(), adjoint_options=adjoint_options)
     if backend == "finite_difference":
         scanner = GPUDeePHFFiniteDifferenceScanner.from_method(method)
     else:
-        scanner = method.nuc_grad_method(backend=backend).as_scanner()
+        driver = method.nuc_grad_method(backend=backend, **driver_options)
+        scanner = driver.as_scanner(backend_options=backend_options)
     reference._deepks_df_ks_spec["xc"] = "lda"
     scanner(h2)
     displaced = h2.set_geom_(h2.atom_coords() * 1.02, unit="Bohr", inplace=False)
@@ -1084,6 +1088,9 @@ def test_gpu_scanner_preserves_df_ks_hamiltonian(
     else:
         assert len(generated) == gradient.call_count == 2
         assert all(call.kwargs["backend"] == backend for call in gradient.call_args_list)
+        expected_options = {**driver_options, **backend_options}
+        assert all(call.kwargs["response_options"] == expected_options for call in gradient.call_args_list)
+        assert scanner.method.adjoint_options == adjoint_options
 
 
 @pytest.mark.parametrize(("owner", "attribute", "value"), [

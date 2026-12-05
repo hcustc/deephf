@@ -75,7 +75,8 @@ SUPPORTED_RESPONSE_OPTIONS = frozenset(
     )
 )
 _ZVECTOR_RESPONSE_OPTIONS = frozenset(
-    ("cphf_tolerance", "residual_tolerance", "max_cycle", "level_shift")
+    ("cphf_tolerance", "residual_tolerance", "max_cycle", "level_shift",
+     "cphf_grid", "response_grid")
 )
 
 
@@ -151,6 +152,37 @@ def _validate_response_options(options) -> dict:
             "unsupported GPU direct-response options: " + ", ".join(unknown)
         )
     return options
+
+
+def _validate_response_grid_option(value, name, *, family):
+    if value is None:
+        return
+    if family not in DFT_FAMILIES:
+        raise ValueError(f"{name} requires an RKS or UKS reference")
+    if isinstance(value, int) and not isinstance(value, bool) and 0 <= value <= 9:
+        return
+    if isinstance(value, tuple) and len(value) == 2 and all(
+        isinstance(n, int) and not isinstance(n, bool) and n > 0 for n in value
+    ):
+        return
+    raise ValueError(
+        f"{name} must be None, an integer level from 0 to 9, "
+        "or a tuple (n_rad, n_ang) of positive integers"
+    )
+
+
+def _build_response_grid(mol, spec):
+    """Build an aligned GPU response quadrature with the backend's default pruning."""
+    from gpu4pyscf.dft.gen_grid import Grids
+
+    grids = Grids(mol)
+    grids.alignment = 128
+    if isinstance(spec, tuple):
+        grids.atom_grid = spec
+    else:
+        grids.level = spec
+    grids.build(with_non0tab=False, sort_grids=True)
+    return grids
 
 
 def _finite_real_scalar(value, name: str) -> float:
@@ -595,8 +627,8 @@ class GPUDeePHF:
             responses.append(one_sided + one_sided.transpose(0, 1, 3, 2))
         return tuple(responses)
 
-    def _prepare_hessian_driver(self):
-        """Bind moving-grid and orbital response to the reference SCF quadrature."""
+    def _prepare_hessian_driver(self, *, make_h1_grid=None, cphf_grid=None):
+        """Use the primary quadrature unless a response step has its own grid."""
         hessian = self.reference.Hessian()
         if getattr(self.reference, "with_df", None) is not None:
             hessian.auxbasis_response = 1
@@ -604,8 +636,18 @@ class GPUDeePHF:
             return hessian
 
         hessian.grid_response = True
-        grids = getattr(self.reference, "grids", None)
-        aligned_grids = None
+        # GPU4PySCF's gen_vind reads the grids from Hessian.base. Shallow-clone
+        # via __dict__ because SCF.__getstate__ drops _numint, _eri, and caches.
+        ref = self.reference
+        if hasattr(ref, "__dict__"):
+            base = type(ref).__new__(type(ref))
+            base.__dict__.update(ref.__dict__)
+        else:
+            base = copy(ref)
+        hessian.base = base
+        base.cphf_grids = None
+
+        grids = getattr(ref, "grids", None)
         if grids is not None:
             aligned_grids = copy(grids)
             alignment = int(getattr(aligned_grids, "alignment", 128))
@@ -614,22 +656,15 @@ class GPUDeePHF:
                 aligned_grids.coords = aligned_grids.weights = None
                 if hasattr(aligned_grids, "non0tab"):
                     aligned_grids.non0tab = None
-            hessian.grids = aligned_grids
+            base.grids = hessian.grids = aligned_grids
 
-        # GPU4PySCF's gen_vind reads the grids from Hessian.base. Shallow-clone
-        # via __dict__ because SCF.__getstate__ drops _numint, _eri, and caches.
-        if hasattr(hessian, "base") and (
-            getattr(self.reference, "cphf_grids", None) is not None or aligned_grids is not grids
-        ):
-            if hasattr(self.reference, "__dict__"):
-                base = object.__new__(type(self.reference))
-                base.__dict__.update(self.reference.__dict__)
-            else:
-                base = copy(self.reference)
-            base.cphf_grids = None
-            if aligned_grids is not None:
-                base.grids = aligned_grids
-            hessian.base = base
+        if make_h1_grid is not None:
+            hessian.grids = _build_response_grid(self.mol, make_h1_grid)
+        if cphf_grid is not None:
+            base.cphf_grids = (
+                hessian.grids if cphf_grid == make_h1_grid
+                else _build_response_grid(self.mol, cphf_grid)
+            )
         return hessian
 
     def _density_response(self, options, *, return_spin_components: bool = False):
@@ -725,12 +760,16 @@ class GPUDeePHF:
             self._overlap_mo_derivative_restricted if restricted
             else self._overlap_mo_derivative_unrestricted
         )
+        make_h1_grid = options.get("response_grid")
+        cphf_grid = options.get("cphf_grid", make_h1_grid)
         grad_resp, matvecs = solve_gpu_zvector_response(
             self.reference,
             potentials_cp,
             options,
             restricted=restricted,
-            prepare_hessian=self._prepare_hessian_driver,
+            prepare_hessian=lambda: self._prepare_hessian_driver(
+                make_h1_grid=make_h1_grid, cphf_grid=cphf_grid
+            ),
             overlap_derivative=overlap_derivative,
         )
         self._operation_counts["gpu_zvector_solves"] = 1
@@ -830,7 +869,10 @@ class GPUDeePHF:
             if unknown:
                 raise ValueError(f"unsupported GPU zvector {source} options: {', '.join(unknown)}")
         # Keep supported response settings as defaults for existing GPU callers.
-        return {**self.response_options, **adjoint_options, **(overrides or {})}
+        effective = {**self.response_options, **adjoint_options, **(overrides or {})}
+        for name in ("cphf_grid", "response_grid"):
+            _validate_response_grid_option(effective.get(name), name, family=self.reference_family)
+        return effective
 
     def nuc_grad_method(
         self,
@@ -839,6 +881,13 @@ class GPUDeePHF:
         retain_details=False,
         **backend_options,
     ):
+        """Build an analytic gradient driver.
+
+        For KS Z-vector gradients, response_grid selects the quadrature for
+        make_h1 and vind. An explicit cphf_grid overrides it for vind alone.
+        Each accepts a grid level (0–9), a (radial, angular) point-count tuple,
+        or None for the primary SCF grid.
+        """
         if backend not in ("direct", "zvector"):
             raise DeePHFCapabilityError(
                 "GPU-native DeePHF supports 'direct' and 'zvector' analytic-gradient backends"
@@ -905,13 +954,13 @@ class GPUDeePHFGradients:
         self.kernel(atmlst=atmlst)
         return self
 
-    def as_scanner(self, **scanner_options):
+    def as_scanner(self, *, backend_options=None, **scanner_options):
         from .gpu_scanner import GPUDeePHFGradientScanner
 
         return GPUDeePHFGradientScanner.from_method(
             self.base,
             backend=self.backend,
-            backend_options=self.response_options,
+            backend_options={**self.response_options, **(backend_options or {})},
             **scanner_options,
         )
 

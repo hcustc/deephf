@@ -5,8 +5,9 @@ from __future__ import annotations
 from collections.abc import Mapping
 from contextlib import contextmanager
 from copy import deepcopy
-from functools import partial
+from functools import partial, wraps
 import hashlib
+import inspect
 import os
 import sys
 from time import perf_counter
@@ -512,6 +513,42 @@ def _gpu_preconditioned_gmres(matvec, rhs, apply_precond, xp, *, rtol, max_iter,
     return solution, bool(rel_res <= rtol), matvecs, float(rel_res)
 
 
+@contextmanager
+def _memoize_xc_kernel(reference):
+    """Reuse XC derivatives while the solve's density and orbitals are fixed."""
+    ni = getattr(reference, "_numint", None)
+    original = getattr(ni, "cache_xc_kernel", None)
+    if not callable(original):
+        yield
+        return
+
+    signature = inspect.signature(original)
+    cache = {}
+
+    @wraps(original)
+    def cached(*args, **kwargs):
+        call = signature.bind(*args, **kwargs)
+        call.apply_defaults()
+        params = call.arguments
+        xc = params["xc_code"] if "xc_code" in params else params["xc"]
+        selector = params["deriv"] if "deriv" in params else params["spin"]
+        key = (id(params["grids"]), str(xc), int(selector))
+        if key not in cache:
+            cache[key] = original(*args, **kwargs)
+        return cache[key]
+
+    inherited = "cache_xc_kernel" not in vars(ni)
+    ni.cache_xc_kernel = cached
+    try:
+        yield
+    finally:
+        if inherited:
+            del ni.cache_xc_kernel
+        else:
+            ni.cache_xc_kernel = original
+        cache.clear()
+
+
 def solve_gpu_zvector_response(
     reference, potentials_cp, options, *, restricted: bool, prepare_hessian, overlap_derivative,
 ):
@@ -618,19 +655,20 @@ def solve_gpu_zvector_response(
     diag_safe = cupy.where(
         cupy.abs(diag) >= 1.0e-3, diag, cupy.where(diag >= 0.0, 1.0e-3, -1.0e-3)
     )
-    z_cp, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
-        _matvec_cp, rhs_z, lambda x: x / diag_safe, cupy,
-        rtol=rtol, max_iter=max_cycle, restart=min(max_cycle, 200, n_vo),
-    )
-    if not converged or not bool(cupy.isfinite(z_cp).all()):
-        raise DeePHFCapabilityError(
-            f"GPU scalar Z-vector GMRES failed (matvecs={matvecs}, "
-            f"relative preconditioned residual={rel_res:.3e}, rtol={rtol:.3e})"
+    with _memoize_xc_kernel(getattr(hessian, "base", reference)):
+        z_cp, converged, matvecs, rel_res = _gpu_preconditioned_gmres(
+            _matvec_cp, rhs_z, lambda x: x / diag_safe, cupy,
+            rtol=rtol, max_iter=max_cycle, restart=min(max_cycle, 200, n_vo),
         )
+        if not converged or not bool(cupy.isfinite(z_cp).all()):
+            raise DeePHFCapabilityError(
+                f"GPU scalar Z-vector GMRES failed (matvecs={matvecs}, "
+                f"relative preconditioned residual={rel_res:.3e}, rtol={rtol:.3e})"
+            )
 
-    # The OO contraction already needs vind(z). Its VO block also checks
-    # the true preconditioned residual without an extra Hessian application.
-    az_cp, pi_oo_list = _apply_response(z_cp)
+        # The OO contraction already needs vind(z). Its VO block also checks
+        # the true preconditioned residual without an extra Hessian application.
+        az_cp, pi_oo_list = _apply_response(z_cp)
     physical_residual = rhs_z - az_cp
     residual_norm = cupy.linalg.norm(physical_residual / diag_safe)
     target_norm = rtol * cupy.linalg.norm(rhs_z / diag_safe)
