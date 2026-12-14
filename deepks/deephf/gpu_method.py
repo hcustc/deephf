@@ -46,6 +46,7 @@ from .gpu_df_ks import (
     _qualified_name,
     _recover_gpu_df_ks as _recover_gpu_df_ks,
     _solver_controls,
+    _validate_direct_h1,
     _validate_response_occupations,
     build_gpu_df_ks_reference,
     solve_gpu_zvector_response,
@@ -72,11 +73,12 @@ SUPPORTED_RESPONSE_OPTIONS = frozenset(
         "max_refinement_cycles",
         "level_shift",
         "coordinate_block_size",
+        "direct_h1",
     )
 )
 _ZVECTOR_RESPONSE_OPTIONS = frozenset(
     ("cphf_tolerance", "residual_tolerance", "max_cycle", "level_shift",
-     "cphf_grid", "response_grid")
+     "cphf_grid", "response_grid", "direct_h1")
 )
 
 
@@ -151,6 +153,7 @@ def _validate_response_options(options) -> dict:
         raise ValueError(
             "unsupported GPU direct-response options: " + ", ".join(unknown)
         )
+    _validate_direct_h1(options)
     return options
 
 
@@ -865,6 +868,7 @@ class GPUDeePHF:
             return _validate_response_options(options)
         adjoint_options = getattr(self, "adjoint_options", {})
         for source, controls in (("response", options), ("adjoint", adjoint_options)):
+            _validate_direct_h1(controls)
             unknown = sorted(set(controls) - _ZVECTOR_RESPONSE_OPTIONS)
             if unknown:
                 raise ValueError(f"unsupported GPU zvector {source} options: {', '.join(unknown)}")
@@ -883,8 +887,11 @@ class GPUDeePHF:
     ):
         """Build an analytic gradient driver.
 
+        Z-vector gradients contract H1 directly for GPU4PySCF DF references,
+        using a central density difference for XC and NLC. Set direct_h1=False
+        to use make_h1, or True to require the DF contraction.
         For KS Z-vector gradients, response_grid selects the quadrature for
-        make_h1 and vind. An explicit cphf_grid overrides it for vind alone.
+        H1 and vind. An explicit cphf_grid overrides it for vind alone.
         Each accepts a grid level (0–9), a (radial, angular) point-count tuple,
         or None for the primary SCF grid.
         """

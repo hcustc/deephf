@@ -465,6 +465,7 @@ def test_gpu_zvector_rejects_invalid_solution_flagged_converged(monkeypatch, bad
     )
     with pytest.raises(DeePHFCapabilityError, match="Z-vector GMRES"):
         method._zvector_response_gradient(np.ones((2, 2)), {})
+    method.reference.Hessian().make_h1.assert_not_called()
 
 
 @pytest.mark.parametrize(("options", "budget"), [({"max_cycle": 1}, 1), ({}, 200)])

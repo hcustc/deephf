@@ -54,3 +54,4 @@ torch = { index = "pytorch-cu128" }
 
 [tool.pytest.ini_options]
 testpaths = ["tests"]
+markers = ["gpu: requires CUDA and GPU4PySCF"]

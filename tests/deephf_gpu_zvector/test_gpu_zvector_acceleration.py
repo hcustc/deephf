@@ -3,6 +3,7 @@
 from contextlib import nullcontext
 from functools import wraps
 import sys
+from time import perf_counter
 from types import SimpleNamespace
 from unittest.mock import Mock
 
@@ -12,7 +13,7 @@ import torch
 from pyscf import gto
 
 from deepks.deephf import gpu_df_ks
-from deepks.deephf.gpu_method import GPUDeePHF, GPUUKSDeePHF
+from deepks.deephf.gpu_method import GPUDeePHF, GPURKSDeePHF, GPUUKSDeePHF
 from deepks.model import SpinCorrNet
 
 
@@ -183,6 +184,7 @@ def test_gradient_cache_tracks_effective_grid_and_tolerance(monkeypatch):
         assert method._zvector_response_gradient.call_count == i + 1
 
 
+@pytest.mark.gpu
 @pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
 def test_oh_df_uks_gradient(monkeypatch):
     pytest.importorskip("gpu4pyscf")
@@ -192,7 +194,7 @@ def test_oh_df_uks_gradient(monkeypatch):
     method = GPUUKSDeePHF(mf, SpinCorrNet([[0, [0.6, 1.0]]], (5,)).double())
     with monkeypatch.context() as uncached_scope:
         uncached_scope.setattr(gpu_df_ks, "_memoize_xc_kernel", nullcontext)
-        uncached = method.gradient(backend="zvector")
+        uncached = method.gradient(backend="zvector", direct_h1=False)
     direct = method.gradient(backend="direct")
     original = mf._numint.cache_xc_kernel
     calls = 0
@@ -204,7 +206,7 @@ def test_oh_df_uks_gradient(monkeypatch):
         return original(*args, **kwargs)
 
     monkeypatch.setattr(mf._numint, "cache_xc_kernel", counted)
-    exact = method.gradient(backend="zvector")
+    exact = method.gradient(backend="zvector", direct_h1=False)
     assert calls == 1 and method.operation_counts["gpu_zvector_matvecs"] > 1
     np.testing.assert_allclose(exact, uncached, rtol=0, atol=1e-13)
     assert np.max(np.abs(exact - direct)) < 1e-7
@@ -224,3 +226,40 @@ def test_oh_df_uks_gradient(monkeypatch):
         assert method._gradient_options == ("zvector", tuple(sorted(controls.items())))
         assert mf.cphf_grids is None
         assert np.max(np.abs(coarse - exact)) < 1e-3
+
+
+@pytest.mark.gpu
+@pytest.mark.skipif(not torch.cuda.is_available(), reason="requires CUDA")
+@pytest.mark.parametrize("driver, atom, spin", [
+    (GPURKSDeePHF, "O 0 0 0; H 0.96 0 0; H -0.24 0.93 0", 0),
+    (GPUUKSDeePHF, "O 0 0 0; H 0.97 0 0", 1),
+])
+def test_df_ks_direct_h1_accuracy_and_timing(driver, atom, spin, record_property):
+    """Time warmed, alternating gradients so neither path hits the result cache."""
+    pytest.importorskip("gpu4pyscf")
+    import cupy
+
+    mol = gto.M(atom=atom, basis="def2-svp", spin=spin, verbose=0)
+    reference = gpu_df_ks.build_gpu_df_ks_reference(mol, xc="wb97x", disp="d3bj")
+    torch.manual_seed(23)
+    method = driver(reference, SpinCorrNet([[0, [0.6, 1.0]]], (5,)).double())
+    timings = {False: [], True: []}
+    max_error = 0.0
+    for trial in range(4):
+        gradients = {}
+        for direct_h1 in (False, True):
+            cupy.cuda.runtime.deviceSynchronize()
+            start = perf_counter()
+            gradients[direct_h1] = method.gradient(backend="zvector", direct_h1=direct_h1)
+            cupy.cuda.runtime.deviceSynchronize()
+            if trial:
+                timings[direct_h1].append(perf_counter() - start)
+        error = np.max(np.abs(gradients[True] - gradients[False]))
+        assert error < 1e-6, f"max gradient difference: {error:.3e} Eh/Bohr"
+        max_error = max(max_error, float(error))
+    legacy, direct = (np.median(timings[flag]) for flag in (False, True))
+    record_property("max_error_eh_per_bohr", max_error)
+    record_property("make_h1_seconds", float(legacy))
+    record_property("direct_h1_seconds", float(direct))
+    print(f"{driver.__name__}: make_h1={legacy:.4f}s direct_h1={direct:.4f}s "
+          f"speedup={legacy / direct:.2f}x max_error={max_error:.3e} Eh/Bohr")

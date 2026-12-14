@@ -549,6 +549,153 @@ def _memoize_xc_kernel(reference):
         cache.clear()
 
 
+def _validate_direct_h1(options):
+    if "direct_h1" in options and not isinstance(options["direct_h1"], bool):
+        raise ValueError("GPU zvector direct_h1 must be a bool")
+
+
+def _use_direct_h1(reference, hessian, options):
+    """Only native DF drivers expose the gradient kernels needed for contraction."""
+    requested = options.get("direct_h1")
+    if requested is False:
+        return False
+    fitting = getattr(getattr(hessian, "base", None), "with_df", None)
+    supported = (
+        fitting is getattr(reference, "with_df", None)
+        and _qualified_name(type(fitting)) == "gpu4pyscf.df.df.DF"
+        and not getattr(reference, "only_dfj", False)
+    )
+    if requested and not supported:
+        raise DeePHFCapabilityError("direct_h1=True requires a GPU4PySCF DF reference")
+    return supported
+
+
+def _df_jk_zvector_contraction(reference, dm_plus, dm_minus, scale, *, restricted):
+    """Polarize the quadratic DF energy gradient, sharing each range's integrals.
+
+    Both spin kernels already differentiate the energy including its 1/2.
+    Bypass the public wrapper, which resets the SCF fitting object on each call.
+    """
+    from gpu4pyscf.df.grad import rhf, uhf
+    from gpu4pyscf.df.int3c2e_bdiv import Int3c2eOpt
+    from gpu4pyscf.gto.mole import SortedMole
+
+    fitting = reference.with_df
+    mol, auxmol = fitting.mol, fitting.auxmol
+    if auxmol is None:
+        from pyscf.df.addons import make_auxmol
+
+        auxmol = make_auxmol(mol, fitting.auxbasis)
+    kernel = rhf._jk_energy_per_atom if restricted else uhf._jk_energy_per_atom
+
+    def polarize(omega, j_factor, k_factor):
+        with mol.with_range_coulomb(omega), auxmol.with_range_coulomb(omega):
+            sorted_mol = SortedMole.from_mol(mol, decontract=True)
+            opt = Int3c2eOpt(sorted_mol, auxmol).build()
+        kwargs = dict(j_factor=j_factor, k_factor=k_factor, hermi=1, auxbasis_response=True)
+        return (kernel(opt, dm_plus, **kwargs) - kernel(opt, dm_minus, **kwargs)) / (2 * scale)
+
+    if not hasattr(reference, "xc"):
+        return polarize(0, 1, 1)
+    ni = reference._numint
+    omega, alpha, hybrid = ni.rsh_and_hybrid_coeff(reference.xc, spin=mol.spin)
+    result = polarize(0, 1, hybrid)
+    if omega != 0 and ni.libxc.is_hybrid_xc(reference.xc):
+        result += polarize(omega, 0, alpha - hybrid)
+    return result
+
+
+def _xc_energy_gradient(gradient, dm, *, restricted):
+    """Match the orbital and moving-grid weights of GPU4PySCF's DF energy_ee."""
+    import cupy
+    from gpu4pyscf.grad import rks, uks
+
+    backend = rks if restricted else uks
+    reference = gradient.base
+    get_exc = backend.get_exc_full_response if gradient.grid_response else backend.get_exc
+    grid, orbital = get_exc(reference._numint, gradient.mol, gradient.grids, reference.xc, dm)
+    result = 2 * cupy.asarray(orbital)
+    if gradient.grid_response:
+        result = result + cupy.asarray(grid)
+    if reference.do_nlc():
+        orbital, grid = backend._get_denlc(gradient, gradient.mol, dm)
+        result += 2 * cupy.asarray(orbital)
+        if gradient.grid_response:
+            result += cupy.asarray(grid)
+    return result
+
+
+def _direct_h1_zvector_contraction(
+    reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, *, restricted,
+):
+    """Contract Z with the fixed-density Fock derivative without forming H1.
+
+    Symmetrization gives each VO/OV block half the amplitude. Only D0 carries
+    the restricted occupation factor: the Z right-hand side already includes it.
+    Zero padding permits batched alpha/beta products with unequal occupations.
+    A zero energy-weighted density suppresses the overlap part of _hcore_energy;
+    the solver handles all overlap terms separately.
+    """
+    import cupy
+
+    weight = 2.0 if restricted else 1.0
+    max_occ = max(block.shape[1] for block in z_blocks)
+    occupied = cupy.zeros((len(coeffs), coeffs[0].shape[0], max_occ), dtype=cupy.float64)
+    virtual_z = cupy.zeros_like(occupied)
+    for spin, (coeff, occ, vir, block) in enumerate(zip(coeffs, occ_idx, vir_idx, z_blocks)):
+        occupied[spin, :, :block.shape[1]] = coeff[:, occ]
+        virtual_z[spin, :, :block.shape[1]] = coeff[:, vir] @ block
+    if restricted:
+        occupied, virtual_z = occupied[0], virtual_z[0]
+    one_sided = virtual_z @ occupied.swapaxes(-1, -2)
+    dz = 0.5 * (one_sided + one_sided.swapaxes(-1, -2))
+    norm_z = float(cupy.linalg.norm(dz))
+    if norm_z == 0:
+        return cupy.zeros((reference.mol.natm, 3), dtype=cupy.float64)
+
+    from gpu4pyscf.grad import rhf
+    from gpu4pyscf.lib.cupy_helper import tag_array
+
+    dm0 = weight * (occupied @ occupied.swapaxes(-1, -2))
+    scale = float(cupy.linalg.norm(dm0)) / max(norm_z, 1e-30)
+    gradient = reference.nuc_grad_method()
+    total = dz if restricted else dz.sum(axis=0)
+    result = rhf._hcore_energy(gradient, total, cupy.zeros_like(total))
+
+    def jk_density(step):
+        """Exact signed factors avoid eigenvalue truncation for indefinite D0 ± a dZ."""
+        mixed = 0.5 * (weight * occupied + step * virtual_z)
+        return tag_array(
+            dm0 + step * dz,
+            factor_l=cupy.concatenate((occupied, mixed), axis=-1),
+            factor_r=cupy.concatenate((mixed, occupied), axis=-1),
+        )
+
+    result += _df_jk_zvector_contraction(
+        reference, jk_density(scale), jk_density(-scale), scale, restricted=restricted
+    )
+    result = cupy.asarray(result)
+    if hasattr(reference, "xc"):
+        gradient.grids = hessian.grids if hessian.grids is not None else reference.grids
+        gradient.grid_response = hessian.grid_response
+        if not gradient.grid_response and gradient.grids.coords is None:
+            gradient.grids.build()
+
+        def xc_gradient(step):
+            """Fixed-grid get_exc needs MOs reproducing D0 + step*dZ to first order."""
+            dm = dm0 + step * dz
+            if not gradient.grid_response:
+                dm = tag_array(
+                    dm, mo_coeff=occupied + (step / (2 * weight)) * virtual_z,
+                    mo_occ=cupy.full(occupied.shape[:-2] + (max_occ,), weight),
+                )
+            return _xc_energy_gradient(gradient, dm, restricted=restricted)
+
+        eps = 1e-5 * scale
+        result += (xc_gradient(eps) - xc_gradient(-eps)) / (2 * eps)
+    return result
+
+
 def solve_gpu_zvector_response(
     reference, potentials_cp, options, *, restricted: bool, prepare_hessian, overlap_derivative,
 ):
@@ -557,6 +704,7 @@ def solve_gpu_zvector_response(
     The caller supplies the Hessian driver and overlap derivatives used by the
     native response, with one AO potential for RHF/RKS or two for UHF/UKS.
     """
+    _validate_direct_h1(options)
     if "cphf_tolerance" not in options:
         default_rtol = min(float(getattr(reference, "conv_tol_cpscf", 1.0e-10)), 1.0e-10)
         options = {**options, "cphf_tolerance": default_rtol}
@@ -576,8 +724,7 @@ def solve_gpu_zvector_response(
 
     mo_energy = reference.mo_energy
     hessian = prepare_hessian()
-    # make_h1 includes the moving-grid XC response in the nuclear perturbation.
-    h1mo = hessian.make_h1(coefficient, occupation)
+    direct_h1 = _use_direct_h1(reference, hessian, options)
     vind = hessian.gen_vind(coefficient, occupation)
 
     weight = 2.0 if restricted else 1.0
@@ -585,17 +732,11 @@ def solve_gpu_zvector_response(
         coeffs = (coefficient,)
         occs = (occupation,)
         energies = (mo_energy,)
-        h1s = (h1mo,)
-        s1s = (overlap_derivative(coefficient, occupation, h1mo.shape),)
         pots = (0.5 * (potentials_cp + potentials_cp.T),)
     else:
         coeffs = (coefficient[0], coefficient[1])
         occs = (occupation[0], occupation[1])
         energies = (mo_energy[0], mo_energy[1])
-        h1s = (h1mo[0], h1mo[1])
-        s1s = overlap_derivative(
-            coefficient, occupation, (h1mo[0].shape, h1mo[1].shape)
-        )
         pots = tuple(0.5 * (p + p.T) for p in potentials_cp)
 
     occ_idx = [o > 0 for o in occs]
@@ -622,16 +763,18 @@ def solve_gpu_zvector_response(
     diag = gaps + level_shift
     n_vo = int(rhs_z.size)
 
+    def _vo_blocks(vector):
+        offset = 0
+        for size, nv, no in zip(vo_sizes, nvir, nocc):
+            yield vector[offset : offset + size].reshape(nv, no)
+            offset += size
+
     def _embed_vo(vo_cp):
         full_blocks = []
-        offset = 0
-        for s in range(len(coeffs)):
-            sz = vo_sizes[s]
-            v_blk = vo_cp[offset : offset + sz].reshape(nvir[s], nocc[s])
-            offset += sz
-            f_blk = cupy.zeros((nmo[s], nocc[s]), dtype=cupy.float64)
-            f_blk[vir_idx[s], :] = v_blk
-            full_blocks.append(f_blk.reshape(1, full_sizes[s]))
+        for spin, block in enumerate(_vo_blocks(vo_cp)):
+            f_blk = cupy.zeros((nmo[spin], nocc[spin]), dtype=cupy.float64)
+            f_blk[vir_idx[spin], :] = block
+            full_blocks.append(f_blk.reshape(1, full_sizes[spin]))
         return cupy.concatenate(full_blocks, axis=1)
 
     def _extract_blocks(full_out):
@@ -686,20 +829,33 @@ def solve_gpu_zvector_response(
                 f"exceeds target {physical_target:.3e} after {matvecs} matvecs"
             )
 
-    grad_resp = cupy.zeros((reference.mol.natm, 3), dtype=cupy.float64)
-    offset = 0
-    for s in range(len(coeffs)):
-        sz = vo_sizes[s]
-        z_s = z_cp[offset : offset + sz].reshape(nvir[s], nocc[s])
-        offset += sz
+    z_blocks = tuple(_vo_blocks(z_cp))
+    if direct_h1:
+        grad_resp = -_direct_h1_zvector_contraction(
+            reference, hessian, coeffs, occ_idx, vir_idx, z_blocks, restricted=restricted
+        )
+        shapes = tuple((reference.mol.natm, 3, nm, no) for nm, no in zip(nmo, nocc))
+    else:
+        h1mo = hessian.make_h1(coefficient, occupation)
+        h1s = (h1mo,) if restricted else h1mo
+        shapes = tuple(block.shape for block in h1s)
+        grad_resp = cupy.zeros((reference.mol.natm, 3), dtype=cupy.float64)
+    if restricted:
+        s1s = (overlap_derivative(coefficient, occupation, shapes[0]),)
+    else:
+        s1s = overlap_derivative(coefficient, occupation, shapes)
+
+    for s, z_s in enumerate(z_blocks):
         c_occ = coeffs[s][:, occ_idx[s]]
         e_occ = energies[s][occ_idx[s]]
-        h1_vo = h1s[s][:, :, vir_idx[s], :]
         s1_vo = s1s[s][:, :, vir_idx[s], :]
         s1_oo = s1s[s][:, :, occ_idx[s], :]
 
         # 1) VO response: -Tr[z^T (h1_vo - s1_vo * eps_occ)]
-        grad_resp -= cupy.einsum("ai,bxai->bx", z_s, h1_vo - s1_vo * e_occ[None, None, None, :])
+        vo_term = s1_vo * e_occ
+        if not direct_h1:
+            vo_term = vo_term - h1s[s][:, :, vir_idx[s], :]
+        grad_resp += cupy.einsum("ai,bxai->bx", z_s, vo_term)
         # 2) OO Pulay and induced-potential response. The 0.5 factor matches
         # the PySCF/GPU4PySCF vind convention for the S1_oo term.
         oo_v = c_occ.T @ pots[s] @ c_occ
