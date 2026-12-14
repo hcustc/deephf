@@ -64,7 +64,36 @@ def reference(request):
     return mf
 
 
-def test_spin_and_uno_against_pyscf(reference):
+def _assert_fused_parity(reference, monkeypatch):
+    occupations, _ = mcscf.addons.make_natural_orbitals(reference)
+    expected_spin = reference.spin_square()[0]
+    major, minor = sorted(reference.mol.nelec, reverse=True)
+    excess = np.minimum(occupations, 2 - occupations).sum() - (major - minor)
+    with monkeypatch.context() as patch:
+        summary = Mock(wraps=state_tracker._uno_summary)
+        patch.setattr(state_tracker, "_uno_summary", summary)
+        patch.setattr(state_tracker, "compute_spin_square", Mock(side_effect=AssertionError))
+        patch.setattr(state_tracker, "compute_uno_diagnostics", Mock(side_effect=AssertionError))
+        svd = Mock(wraps=np.linalg.svd)
+        patch.setattr(np.linalg, "svd", svd)
+        diagnostics = state_tracker.compute_state_diagnostics(reference, lam_min=0.123456789)
+        assert svd.call_count == int(reference.mo_occ.ndim == 2)
+    assert diagnostics["lam_min"] == 0.123456789
+    # Observe the values before the five-decimal public formatting boundary.
+    hono, somo, luno, fod, _ = summary.call_args.args
+    np.testing.assert_allclose(
+        [diagnostics["s2"], hono, luno, fod],
+        [expected_spin, occupations[minor - 1], occupations[major], excess],
+        atol=1e-12, rtol=0,
+    )
+    if major == minor:
+        assert somo is None
+    else:
+        np.testing.assert_allclose(somo, occupations[minor], atol=1e-12, rtol=0)
+
+
+def test_spin_and_uno_against_pyscf(reference, monkeypatch):
+    _assert_fused_parity(reference, monkeypatch)
     entry = StateTracker().record(reference)
     occupations, _ = mcscf.addons.make_natural_orbitals(reference)
     n_alpha, n_beta = reference.mol.nelec
@@ -146,7 +175,7 @@ def test_gpu_state_diagnostics_with_and_without_history(reference):
 
 
 @pytest.mark.parametrize("spin_family", ["uhf", "uks"])
-def test_broken_symmetry_singlet_reports_spin_contamination(spin_family):
+def test_broken_symmetry_singlet_reports_spin_contamination(spin_family, monkeypatch):
     mol = gto.M(atom="H 0 0 0; H 0 0 4", unit="Angstrom", basis="sto-3g", verbose=0)
     unrestricted, restricted = (
         (scf.UHF(mol), scf.RHF(mol)) if spin_family == "uhf" else (dft.UKS(mol), dft.RKS(mol))
@@ -159,6 +188,7 @@ def test_broken_symmetry_singlet_reports_spin_contamination(spin_family):
     assert unrestricted.mo_occ.ndim == 2 and mol.spin == 0
     expected = unrestricted.spin_square()[0]
     assert expected == pytest.approx(1.0, abs=1e-3)
+    _assert_fused_parity(unrestricted, monkeypatch)
 
     # Embed the restricted solution in the same two-channel representation.
     closed_shell = unrestricted.copy()
@@ -224,6 +254,9 @@ def test_state_tracker_gates_on_unrounded_overlap():
 
 
 @pytest.mark.parametrize(("setting", "value"), [
+    ("overlap_mode", "unknown"), ("overlap_mode", None),
+    ("auto_lowdin_disp_A", -0.01), ("auto_lowdin_disp_A", np.inf),
+    ("auto_lowdin_disp_A", np.nan), ("auto_lowdin_disp_A", True),
     ("min_sigma_warn", np.nan), ("min_sigma_warn", 1.01), ("min_sigma_warn", -0.01),
     ("delta_s2_warn", np.inf), ("delta_s2_warn", -0.01),
     ("max_pair_dev_warn", np.nan), ("max_pair_dev_warn", 2.01), ("max_pair_dev_warn", -0.01),
@@ -269,6 +302,135 @@ def test_state_tracker_uses_custom_unrounded_uno_threshold(h2):
     assert not default["uno"]["single_ref_healthy"] and not strict["healthy"]
     assert relaxed["uno"]["single_ref_healthy"] and relaxed["healthy"]
     assert not relaxed["warnings"]
+
+
+def test_cholesky_uno_matches_clipped_spectrum(h2, monkeypatch):
+    metric = h2.intor("int1e_ovlp")
+    density = np.array([[1.1, -0.3], [-0.3, 0.8]])
+    eigvalsh = np.linalg.eigvalsh
+    spectra = []
+
+    def spectrum(matrix):
+        spectra.append(eigvalsh(matrix))
+        return spectra[-1]
+
+    monkeypatch.setattr(h2, "intor", Mock(side_effect=AssertionError))
+    monkeypatch.setattr(np.linalg, "eigvalsh", spectrum)
+    eigh = Mock(wraps=np.linalg.eigh)
+    monkeypatch.setattr(np.linalg, "eigh", eigh)
+    fast = state_tracker.compute_uno_diagnostics(h2, density, 0, ovlp=metric)
+    eigh.assert_not_called()
+    monkeypatch.setattr(np.linalg, "cholesky", Mock(side_effect=np.linalg.LinAlgError))
+    assert fast == state_tracker.compute_uno_diagnostics(h2, density, 0, ovlp=metric)
+    eigh.assert_called_once()
+    np.testing.assert_allclose(spectra[0], spectra[1], atol=1e-12, rtol=0)
+
+
+@pytest.mark.parametrize("small", [0.0, 1e-14, 1e-12])
+def test_uno_clips_singular_and_weak_pivots(h2, small, monkeypatch):
+    eigh = Mock(wraps=np.linalg.eigh)
+    monkeypatch.setattr(np.linalg, "eigh", eigh)
+    result = state_tracker.compute_uno_diagnostics(
+        h2, np.diag([1.8, 2e11]), 0, ovlp=np.diag([1.0, small]),
+    )
+    eigh.assert_called_once()
+    assert result["n_LUNO"] == 0.2
+
+
+@pytest.mark.parametrize("case", ["nonorthogonal", "fractional", "spin_square", "make_rdm1"])
+def test_fused_path_respects_general_references(h2, monkeypatch, case):
+    candidate = scf.UHF(h2).run()
+    if case == "nonorthogonal":
+        candidate.mo_coeff[0, :, 0] *= 0.9
+    elif case == "fractional":
+        candidate.mo_occ[0, 0] = 0.8
+    elif case == "spin_square":
+        candidate.spin_square = lambda: (0.123456789, 1.0)
+    else:
+        density = 0.8 * candidate.make_rdm1()
+        candidate.make_rdm1 = lambda: density
+    expected = state_tracker.compute_uno_diagnostics(h2, candidate.make_rdm1(), 0)
+    fallback = Mock(wraps=state_tracker.compute_spin_square)
+    monkeypatch.setattr(state_tracker, "compute_spin_square", fallback)
+    result = state_tracker.compute_state_diagnostics(candidate)
+    fallback.assert_called_once_with(candidate)
+    assert result["uno"] == expected
+    assert result["s2"] == candidate.spin_square()[0]
+
+
+def _translated(reference, distance):
+    moved = reference.copy()
+    coords = reference.mol.atom_coords(unit="Angstrom") + [0, 0, distance]
+    moved.mol = reference.mol.set_geom_(coords, unit="Angstrom", inplace=False)
+    return moved
+
+
+@pytest.mark.parametrize("mode", ["lowdin", "auto"])
+def test_atom_following_translation_and_switch_rollback(reference, mode):
+    moved = _translated(reference, 0.5)
+    original = reference.mol, reference.mo_coeff, reference.mo_occ
+    compare = state_tracker.occupied_subspace_lowdin_min_sigma
+    assert occupied_subspace_min_sigma(*original, moved.mol, moved.mo_coeff, moved.mo_occ) < 0.70
+    assert compare(*original, moved.mol, moved.mo_coeff, moved.mo_occ) > 0.95
+    cartesian = StateTracker()
+    cartesian.record(reference)
+    with pytest.raises(RootContinuityError, match="root_switch"):
+        cartesian.record(moved, require_continuity=True)
+    tracker = StateTracker(overlap_mode=mode)
+    tracker.record(reference)
+    for anchor, candidate in [(reference, moved), (moved, reference)]:
+        flipped = candidate.copy()
+        flipped.mo_occ = candidate.mo_occ.copy()
+        channel = flipped.mo_occ if flipped.mo_occ.ndim == 1 else flipped.mo_occ[1]
+        pair = [np.flatnonzero(channel > 0)[-1], np.flatnonzero(channel == 0)[0]]
+        channel[pair] = channel[pair[::-1]]
+        raw = compare(anchor.mol, anchor.mo_coeff, anchor.mo_occ,
+                      flipped.mol, flipped.mo_coeff, flipped.mo_occ)
+        np.testing.assert_allclose(raw, 0.0, atol=1e-12, rtol=0)
+        saved = vars(tracker).copy()
+        history = tracker.history.copy()
+        with pytest.raises(RootContinuityError, match="root_switch"):
+            tracker.record(flipped, require_continuity=True)
+        invalid = candidate.copy()
+        invalid.spin_square = lambda: (np.nan, 1.0)
+        invalid.make_rdm1 = lambda: np.full_like(candidate.make_rdm1(), np.nan)
+        with pytest.raises(ValueError, match="density"):
+            tracker.record(invalid)
+        assert tracker.history == history
+        assert all(vars(tracker)[key] is value for key, value in saved.items())
+        accepted = tracker.record(candidate, require_continuity=True)
+        assert accepted["healthy"] and accepted["min_sigma_occ"] > 0.95
+
+
+def test_auto_lazy_metric_and_cache_invalidation(h2, monkeypatch):
+    reference = scf.UHF(h2).run()
+    steps = [_translated(reference, distance) for distance in (0, 0.01, 0.51, 1.01, 1.02, 0)]
+    tracker = StateTracker(overlap_mode="auto")
+    overlap = Mock(wraps=state_tracker._overlap)
+    eigh = Mock(wraps=np.linalg.eigh)
+    monkeypatch.setattr(state_tracker, "_overlap", overlap)
+    monkeypatch.setattr(np.linalg, "eigh", eigh)
+    monkeypatch.setattr(np.linalg, "eigvalsh", Mock(side_effect=AssertionError))
+    for index, (step, count) in enumerate(zip(steps, [0, 0, 2, 3, 3, 5]), 1):
+        tracker.record(step, require_continuity=True)
+        assert overlap.call_count == index
+        assert eigh.call_count == count
+
+
+def test_lowdin_rejects_rank_and_ao_mismatch(h2):
+    reference = scf.RHF(h2).run()
+    original = h2, reference.mo_coeff, reference.mo_occ
+    compare = state_tracker.occupied_subspace_lowdin_min_sigma
+    with pytest.raises(ValueError, match="occupied channel"):
+        compare(*original, h2, reference.mo_coeff, np.zeros_like(reference.mo_occ))
+    larger = scf.RHF(gto.M(atom=h2.atom, basis="6-31g", verbose=0)).run()
+    with pytest.raises(ValueError, match="AO count"):
+        compare(*original, larger.mol, larger.mo_coeff, larger.mo_occ)
+    tracker = StateTracker(overlap_mode="lowdin")
+    first = tracker.record(reference)
+    with pytest.raises(ValueError, match="AO count"):
+        tracker.record(larger)
+    assert tracker.history == [first]
 
 
 def test_gpu_zvector_driver_forwards_backend_and_options():
